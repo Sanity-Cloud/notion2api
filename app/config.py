@@ -5,14 +5,26 @@ from app.workspace_routing import (
     default_workspace_definition,
     expand_accounts_for_workspaces,
 )
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 # Explicit process/profile settings take precedence over repository .env defaults.
 if "NOTION2API_ENV_FILE" in os.environ:
     _runtime_env_file = os.environ["NOTION2API_ENV_FILE"]
-    if not _runtime_env_file.strip() or not os.path.isfile(_runtime_env_file):
-        raise RuntimeError("NOTION2API_ENV_FILE must reference a readable dotenv file")
-    if not load_dotenv(dotenv_path=_runtime_env_file, override=False):
+    if not _runtime_env_file.strip():
+        raise RuntimeError("NOTION2API_ENV_FILE must not be blank")
+    # Parse the selected file through one open handle. The selected file must
+    # declare the account source; inherited selectors may override a declared
+    # selector, but cannot replace a missing protected account binding.
+    try:
+        with open(_runtime_env_file, "r", encoding="utf-8") as _runtime_env_stream:
+            _selected_bindings = dotenv_values(stream=_runtime_env_stream)
+            if not any(_selected_bindings.get(key) for key in ("NOTION_ACCOUNTS_FILE", "NOTION_ACCOUNTS")):
+                raise RuntimeError("NOTION2API_ENV_FILE must declare a Notion account source")
+            _runtime_env_stream.seek(0)
+            _runtime_env_loaded = load_dotenv(stream=_runtime_env_stream, override=False)
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError("NOTION2API_ENV_FILE could not be read") from exc
+    if not _runtime_env_loaded:
         raise RuntimeError("NOTION2API_ENV_FILE is empty or dotenv loading is disabled")
 else:
     load_dotenv(override=False)

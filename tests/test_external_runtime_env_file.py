@@ -21,7 +21,11 @@ def test_explicit_runtime_env_and_process_precedence(tmp_path: Path, preexisting
         encoding="utf-8",
     )
     envfile = tmp_path / "runtime.env"
-    envfile.write_text("SANITYCLOUD_TEST_RUNTIME_ENV=from-external-file\n", encoding="utf-8")
+    envfile.write_text(
+        f"NOTION_ACCOUNTS_FILE={accounts}\n"
+        "SANITYCLOUD_TEST_RUNTIME_ENV=from-external-file\n",
+        encoding="utf-8",
+    )
     environ = os.environ.copy()
     environ["NOTION_ACCOUNTS_FILE"] = str(accounts)
     environ["NOTION2API_ENV_FILE"] = str(envfile)
@@ -71,4 +75,117 @@ def test_explicit_config_rejects_missing_or_unloaded_env(tmp_path: Path, mode: s
         check=False,
     )
     assert result.returncode != 0, "missing/empty/disabled explicit env must fail closed"
+    assert "NOTION2API_ENV_FILE" in result.stderr
+
+def test_explicit_config_read_permission_failure_is_controlled(tmp_path: Path):
+    """An OS read failure must be reported as a controlled account-config error."""
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text(
+        json.dumps([{"token_v2": "dummy-test-only", "space_id": "test-space", "user_id": "test-user"}]),
+        encoding="utf-8",
+    )
+    runtime = tmp_path / "protected.env"
+    runtime.write_text("SANITYCLOUD_TEST_RUNTIME_ENV=test-only\n", encoding="utf-8")
+    environ = os.environ.copy()
+    environ["NOTION_ACCOUNTS_FILE"] = str(accounts)
+    environ["NOTION2API_ENV_FILE"] = str(runtime)
+    environ.pop("PYTHON_DOTENV_DISABLED", None)
+    # Simulates the actual PermissionError raised for the selected file, without
+    # relying on Windows ACL inheritance or administrator privileges in CI.
+    script = """import builtins, os
+real_open = builtins.open
+def deny_selected_file(path, *args, **kwargs):
+    if os.fspath(path) == os.environ['NOTION2API_ENV_FILE']:
+        raise PermissionError('simulated explicit env ACL denial')
+    return real_open(path, *args, **kwargs)
+builtins.open = deny_selected_file
+import app.config
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        env=environ,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "RuntimeError: NOTION2API_ENV_FILE" in result.stderr
+
+@pytest.mark.parametrize(
+    ("explicit", "inherited", "expected"),
+    [
+        ("file", "file", "process"),
+        ("inline", "inline", "process"),
+        ("file", "inline", "explicit"),
+        ("inline", "file", "process"),
+        ("file", "both", "process"),
+        ("inline", "both", "process"),
+    ],
+)
+def test_runtime_account_selector_precedence_matrix(tmp_path: Path, explicit, inherited, expected):
+    """Document process-override precedence without using real provider accounts."""
+    def account(space):
+        return {"token_v2": "dummy-test-only", "space_id": space, "user_id": "test-user"}
+
+    explicit_accounts = tmp_path / "explicit-accounts.json"
+    process_accounts = tmp_path / "process-accounts.json"
+    explicit_accounts.write_text(json.dumps([account("explicit")]), encoding="utf-8")
+    process_accounts.write_text(json.dumps([account("process")]), encoding="utf-8")
+    runtime = tmp_path / "governed-runtime.env"
+    if explicit == "file":
+        line = f"NOTION_ACCOUNTS_FILE={explicit_accounts}\n"
+    else:
+        line = "NOTION_ACCOUNTS='" + json.dumps([account("explicit")]) + "'\n"
+    runtime.write_text(line, encoding="utf-8")
+    environ = os.environ.copy()
+    for key in ("NOTION_ACCOUNTS_FILE", "NOTION_ACCOUNTS", "PYTHON_DOTENV_DISABLED"):
+        environ.pop(key, None)
+    environ["NOTION2API_ENV_FILE"] = str(runtime)
+    if inherited in ("file", "both"):
+        environ["NOTION_ACCOUNTS_FILE"] = str(process_accounts)
+    if inherited in ("inline", "both"):
+        environ["NOTION_ACCOUNTS"] = json.dumps([account("process")])
+    result = subprocess.run(
+        [sys.executable, "-c", "import app.config;print(app.config.ACCOUNTS[0]['space_id'])"],
+        cwd=Path(__file__).resolve().parents[1],
+        env=environ,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-1000:]
+    assert result.stdout.strip().splitlines()[-1] == expected
+
+@pytest.mark.parametrize("contents", [
+    "SANITYCLOUD_TEST_RUNTIME_ENV=unrelated-only\n",
+    "NOTION_ACCOUNTS_FILE=\n",
+    "NOTION_ACCOUNTS=\n",
+])
+def test_selected_runtime_file_must_declare_accounts(tmp_path: Path, contents: str):
+    """An explicit file cannot use only inherited/stale account selectors."""
+    stale = tmp_path / "stale-process-accounts.json"
+    stale.write_text(
+        json.dumps([{"token_v2": "dummy-test-only", "space_id": "stale-process", "user_id": "test-user"}]),
+        encoding="utf-8",
+    )
+    runtime = tmp_path / "incomplete-runtime.env"
+    runtime.write_text(contents, encoding="utf-8")
+    environ = os.environ.copy()
+    environ["NOTION2API_ENV_FILE"] = str(runtime)
+    environ["NOTION_ACCOUNTS_FILE"] = str(stale)
+    environ.pop("NOTION_ACCOUNTS", None)
+    environ.pop("PYTHON_DOTENV_DISABLED", None)
+    result = subprocess.run(
+        [sys.executable, "-c", "import app.config"],
+        cwd=Path(__file__).resolve().parents[1],
+        env=environ,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode != 0, "incomplete explicit env must not adopt inherited accounts"
     assert "NOTION2API_ENV_FILE" in result.stderr
