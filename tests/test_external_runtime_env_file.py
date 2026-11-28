@@ -41,6 +41,8 @@ def test_explicit_runtime_env_and_process_precedence(tmp_path: Path, preexisting
     )
     assert result.returncode == 0, result.stderr[-1000:]
     assert result.stdout.strip().splitlines()[-1] == expected
+
+
 @pytest.mark.parametrize("mode", ["missing", "empty", "disabled", "blank_path"])
 def test_explicit_config_rejects_missing_or_unloaded_env(tmp_path: Path, mode: str):
     """Explicit runtime account config must never silently fall back to unrelated accounts."""
