@@ -8,7 +8,14 @@ from app.workspace_routing import (
 from dotenv import load_dotenv
 
 # Explicit process/profile settings take precedence over repository .env defaults.
-load_dotenv(dotenv_path=os.environ.get("NOTION2API_ENV_FILE") or None, override=False)
+if "NOTION2API_ENV_FILE" in os.environ:
+    _runtime_env_file = os.environ["NOTION2API_ENV_FILE"]
+    if not _runtime_env_file.strip() or not os.path.isfile(_runtime_env_file):
+        raise RuntimeError("NOTION2API_ENV_FILE must reference a readable dotenv file")
+    if not load_dotenv(dotenv_path=_runtime_env_file, override=False):
+        raise RuntimeError("NOTION2API_ENV_FILE is empty or dotenv loading is disabled")
+else:
+    load_dotenv(override=False)
 
 REQUIRED_ACCOUNT_FIELDS = {"token_v2", "space_id", "user_id"}
 
