@@ -5,10 +5,29 @@ from app.workspace_routing import (
     default_workspace_definition,
     expand_accounts_for_workspaces,
 )
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 # Explicit process/profile settings take precedence over repository .env defaults.
-load_dotenv(override=False)
+if "NOTION2API_ENV_FILE" in os.environ:
+    _runtime_env_file = os.environ["NOTION2API_ENV_FILE"]
+    if not _runtime_env_file.strip():
+        raise RuntimeError("NOTION2API_ENV_FILE must not be blank")
+    # Parse the selected file through one open handle. The selected file must
+    # declare the account source; inherited selectors may override a declared
+    # selector, but cannot replace a missing protected account binding.
+    try:
+        with open(_runtime_env_file, "r", encoding="utf-8") as _runtime_env_stream:
+            _selected_bindings = dotenv_values(stream=_runtime_env_stream)
+            if not any(_selected_bindings.get(key) for key in ("NOTION_ACCOUNTS_FILE", "NOTION_ACCOUNTS")):
+                raise RuntimeError("NOTION2API_ENV_FILE must declare a Notion account source")
+            _runtime_env_stream.seek(0)
+            _runtime_env_loaded = load_dotenv(stream=_runtime_env_stream, override=False)
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError("NOTION2API_ENV_FILE could not be read") from exc
+    if not _runtime_env_loaded:
+        raise RuntimeError("NOTION2API_ENV_FILE is empty or dotenv loading is disabled")
+else:
+    load_dotenv(override=False)
 
 REQUIRED_ACCOUNT_FIELDS = {"token_v2", "space_id", "user_id"}
 
@@ -60,13 +79,33 @@ def load_accounts():
     accounts_file = os.getenv("NOTION_ACCOUNTS_FILE") or default_accounts_file
     accounts_json = None
 
-    if os.path.exists(accounts_file):
-        with open(accounts_file, "r", encoding="utf-8") as f:
-            accounts_json = f.read().strip()
-
-    # text
-    if not accounts_json:
-        accounts_json = os.getenv("NOTION_ACCOUNTS")
+    if "NOTION2API_ENV_FILE" in os.environ:
+        # A governed runtime selects one effective account source. The file
+        # selector takes precedence; failed file reads must never switch to
+        # inherited inline credentials or repository accounts.json.
+        effective_file = os.getenv("NOTION_ACCOUNTS_FILE")
+        if effective_file is not None:
+            if not effective_file.strip():
+                raise ValueError("NOTION_ACCOUNTS_FILE must not be blank in explicit runtime mode")
+            try:
+                with open(effective_file, "r", encoding="utf-8") as handle:
+                    accounts_json = handle.read().strip()
+            except (OSError, UnicodeError) as exc:
+                raise ValueError("NOTION_ACCOUNTS_FILE could not be read in explicit runtime mode") from exc
+            if not accounts_json:
+                raise ValueError("NOTION_ACCOUNTS_FILE is empty in explicit runtime mode")
+        else:
+            accounts_json = os.getenv("NOTION_ACCOUNTS")
+            if not accounts_json or not accounts_json.strip():
+                raise ValueError("NOTION_ACCOUNTS is missing in explicit runtime mode")
+    else:
+        # Preserve legacy fallback only when no explicit governed runtime file
+        # was selected; existing installations keep their prior behavior.
+        if os.path.exists(accounts_file):
+            with open(accounts_file, "r", encoding="utf-8") as f:
+                accounts_json = f.read().strip()
+        if not accounts_json:
+            accounts_json = os.getenv("NOTION_ACCOUNTS")
 
     if not accounts_json:
         raise ValueError("text accounts.json text NOTION_ACCOUNTS text")
