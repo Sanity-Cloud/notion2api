@@ -217,11 +217,26 @@ def _record_live_chat_history_turn(
             raise
 
 
+def _enforce_sterncounty_read_only(client: Any | None, req_body: ChatCompletionRequest) -> None:
+    """Do not allow Notion AI to mutate content via a read-only SternCounty route."""
+    if getattr(client, "workspace_key", "") != "stcloud-sterncounty":
+        return
+    if req_body.notion_mode != "ask" or req_body.notion_task is not None:
+        openai_error(
+            "The SternCounty route is read-only until its account-visible output "
+            "and feedback destinations pass independent acceptance.",
+            "sterncounty_read_only",
+            status_code=403,
+            param="notion_mode",
+        )
+
+
 def _apply_notion_request_options(
     transcript: list[dict[str, Any]],
     req_body: ChatCompletionRequest,
     client: Any | None = None,
 ) -> list[dict[str, Any]]:
+    _enforce_sterncounty_read_only(client, req_body)
     instructions = (
         combine_governance_instructions(client, req_body.notion_instructions)
         if client is not None
