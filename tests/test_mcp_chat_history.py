@@ -89,7 +89,7 @@ def test_chat_history_search_routes_with_pagination_and_redacted_provenance(monk
 
     assert calls[-1] == (
         "/v1/chat-history/search",
-        {"q": "governance", "limit": 10, "offset": 5},
+        {"account_index": 0, "q": "governance", "limit": 10, "offset": 5},
     )
     assert result["ok"] is True
     assert result["pagination"] == {
