@@ -2272,7 +2272,8 @@ def test_keyword_dump_response_is_quarantined_by_terminal_normalization():
     assert evidence["response"]["response_text"] == text
 
 
-def test_messages_fallback_includes_persisted_job_prompt(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reply_layout", ["direct", "nested"])
+def test_messages_fallback_includes_persisted_job_prompt(monkeypatch, tmp_path, reply_layout):
     db_path = tmp_path / "conversations.db"
     import sqlite3
 
@@ -2311,7 +2312,8 @@ def test_messages_fallback_includes_persisted_job_prompt(monkeypatch, tmp_path):
                     "session_name": "session-1",
                     "conversation_id": "mcp-session-1",
                     "prompt": "Create the Academy page tree.",
-                    "response_text": "Created the Academy outline.",
+                    **({"response_text": "Created the Academy outline."} if reply_layout == "direct"
+                       else {"response": {"response_text": "Created the Academy outline."}}),
                     "updated_at": 20,
                     "created_at": 10,
                 }
@@ -2329,6 +2331,25 @@ def test_messages_fallback_includes_persisted_job_prompt(monkeypatch, tmp_path):
     assert result.messages[0]["content"] == "Create the Academy page tree."
     assert result.messages[1]["role"] == "assistant"
     assert result.messages[1]["content"] == "Created the Academy outline."
+
+    last = mcp_server._read_last_local_response(session_name="session-1")
+    assert last.ok is True
+    assert last.found is True
+    assert last.response_text == "Created the Academy outline."
+    assert last.persistence_source == "mcp_job_store"
+    assert last.reconciliation_required is True
+
+
+@pytest.mark.parametrize("quarantine_location", ["job", "nested_response", "nested_integrity"])
+def test_completed_job_readback_does_not_expose_quarantine(quarantine_location):
+    job = {"response": {"response_text": "PRIVATE QUARANTINED OUTPUT"}}
+    if quarantine_location == "job":
+        job["quarantined"] = True
+    elif quarantine_location == "nested_response":
+        job["response"]["quarantined"] = True
+    else:
+        job["response"]["output_integrity"] = {"quarantine_required": True}
+    assert mcp_server._completed_job_response_text(job) == ""
 
 
 def test_mcp_chat_surfaces_expose_exact_reasoning_effort_schema(monkeypatch):

@@ -2358,6 +2358,19 @@ def _job_response_text(response: dict[str, Any] | None) -> str:
     return ""
 
 
+def _completed_job_response_text(job: dict[str, Any]) -> str:
+    """Read completed visible output without projecting quarantined content."""
+    response = job.get("response")
+    response_dict = response if isinstance(response, dict) else {}
+    for item in (job, response_dict):
+        integrity = item.get("output_integrity")
+        if item.get("quarantined") or (
+            isinstance(integrity, dict) and integrity.get("quarantine_required")
+        ):
+            return ""
+    return _job_response_text(job) or _job_response_text(response_dict)
+
+
 def _normalize_terminal_output(
     response: dict[str, Any],
     *,
@@ -4546,7 +4559,7 @@ def _read_local_messages(session_name: str | None = None, conversation_id: str |
             for job in sorted(all_jobs.values(), key=lambda j: j.get("updated_at") or j.get("created_at") or 0, reverse=True):
                 if str(job.get("status")) == "completed" and not job.get("quarantined"):
                     if str(job.get("session_name")) == key or str(job.get("conversation_id")) == resolved_id:
-                        text = _job_response_text(job)
+                        text = _completed_job_response_text(job)
                         if text:
                             created_ts = int(job.get("updated_at") or job.get("created_at") or 0)
                             prompt_text = str(job.get("prompt") or "")
@@ -4600,7 +4613,7 @@ def _read_last_local_response(session_name: str | None = None, conversation_id: 
             for job in sorted(all_jobs.values(), key=lambda j: j.get("updated_at") or j.get("created_at") or 0, reverse=True):
                 if str(job.get("status")) == "completed" and not job.get("quarantined"):
                     if str(job.get("session_name")) == key or str(job.get("conversation_id")) == resolved_id:
-                        text = _job_response_text(job)
+                        text = _completed_job_response_text(job)
                         if text:
                             completed_job = (job, text)
                             break
