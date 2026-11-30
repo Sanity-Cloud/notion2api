@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import os
 import re
 import sqlite3
@@ -1269,6 +1270,8 @@ class ConversationManager:
         user_prompt: str,
         assistant_reply: str,
         assistant_thinking: str = "",
+        *,
+        request_id: str | None = None,
     ) -> int:
         """
         Persist one complete user/assistant turn and advance round index.
@@ -1283,6 +1286,32 @@ class ConversationManager:
             # processes from reading the same next_round_index before either
             # increments it.
             conn.execute("BEGIN IMMEDIATE")
+            request_key = str(request_id or "").strip()
+            prompt_hash = hashlib.sha256(user_prompt.encode("utf-8")).hexdigest()
+            reply_hash = hashlib.sha256(assistant_reply.encode("utf-8")).hexdigest()
+            if request_key:
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS mcp_chat_turn_receipts (
+                        request_id TEXT PRIMARY KEY,
+                        conversation_id TEXT NOT NULL,
+                        prompt_sha256 TEXT NOT NULL,
+                        reply_sha256 TEXT NOT NULL,
+                        round_index INTEGER NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                    )"""
+                )
+                existing_receipt = conn.execute(
+                    """SELECT conversation_id, prompt_sha256, reply_sha256, round_index
+                    FROM mcp_chat_turn_receipts WHERE request_id=?""",
+                    (request_key,),
+                ).fetchone()
+                if existing_receipt:
+                    if (existing_receipt["conversation_id"] != conversation_id
+                        or existing_receipt["prompt_sha256"] != prompt_hash
+                        or existing_receipt["reply_sha256"] != reply_hash):
+                        raise ValueError("Chat request_id already belongs to a different turn")
+                    return int(existing_receipt["round_index"])
             conv_row = conn.execute(
                 "SELECT id, next_round_index FROM conversations WHERE id = ?",
                 (conversation_id,),
@@ -1347,6 +1376,13 @@ class ConversationManager:
                 "UPDATE conversations SET next_round_index = ? WHERE id = ?",
                 (round_index + 1, conversation_id),
             )
+            if request_key:
+                conn.execute(
+                    """INSERT INTO mcp_chat_turn_receipts
+                    (request_id, conversation_id, prompt_sha256, reply_sha256,
+                     round_index, created_at) VALUES (?, ?, ?, ?, ?, ?)""",
+                    (request_key, conversation_id, prompt_hash, reply_hash, round_index, created_at),
+                )
             conn.commit()
 
         return round_index

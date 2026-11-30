@@ -2414,3 +2414,168 @@ def test_runtime_audit_reports_configured_imported_history_path(monkeypatch, tmp
     audit = mcp_server._runtime_audit(client, "terra")
 
     assert audit["imported_history_db"] == str(configured)
+
+
+def test_mcp_completion_job_commits_native_turn_to_sqlite(monkeypatch, tmp_path):
+    from app.conversation import ConversationManager
+
+    path = tmp_path / "conversations.db"
+    manager = ConversationManager(db_path=str(path))
+    conversation = manager.new_conversation(conversation_id="mcp-job-integration")
+    monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
+
+    class FakeClient:
+        base_url = "http://127.0.0.1:8120"
+        timeout = 10
+
+        async def post_chat_stream(self, route, payload, progress_callback):
+            assert route == "/v1/chat/completions"
+            return {
+                "ok": True,
+                "status_code": 200,
+                "choices": [{"message": {"content": "native response"}}],
+            }
+
+    result = asyncio.run(mcp_server._run_chat_completion_job(
+        client=FakeClient(),
+        path="/v1/chat/completions",
+        payload={"messages": [{"role": "user", "content": "what is the test?"}]},
+        model="terra",
+        session_key="mcp-job-integration",
+        conversation_id=conversation,
+        session_created=True,
+        request_id="mcp-job-integration-request",
+        wait_seconds=0,
+        baseline_message_id=0,
+    ))
+    assert result["ok"] is True
+    assert result["response_text"] == "native response"
+    assert result["raw"]["sqlite_turn_reconciliation"]["status"] == "sqlite_committed"
+    with manager._get_conn() as conn:
+        rows = conn.execute(
+            "SELECT role, content FROM messages WHERE conversation_id=? ORDER BY id",
+            (conversation,),
+        ).fetchall()
+    assert [(row["role"], row["content"]) for row in rows] == [
+        ("user", "what is the test?"), ("assistant", "native response"),
+    ]
+
+
+def test_mcp_sqlite_reconciles_completed_native_turn_without_resubmission(monkeypatch, tmp_path):
+    from app.conversation import ConversationManager
+
+    path = tmp_path / "conversations.db"
+    manager = ConversationManager(db_path=str(path))
+    conversation = manager.new_conversation(conversation_id="mcp-synthetic-turn")
+    monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
+    completed = {
+        "ok": True,
+        "status": "completed",
+        "response_text": "native completed answer",
+        "quarantined": False,
+    }
+
+    receipt = mcp_server._reconcile_completed_mcp_turn(
+        conversation_id=conversation,
+        request_id="mcp-synthetic-request",
+        baseline_message_id=0,
+        prompt_text="synthetic prompt",
+        response=completed,
+    )
+    assert receipt == {"status": "sqlite_committed", "reconciliation_required": False}
+    with manager._get_conn() as conn:
+        rows = conn.execute(
+            "SELECT role, content FROM messages WHERE conversation_id=? ORDER BY id",
+            (conversation,),
+        ).fetchall()
+        request_receipts = conn.execute(
+            "SELECT request_id FROM mcp_chat_turn_receipts WHERE conversation_id=?",
+            (conversation,),
+        ).fetchall()
+    assert [(row["role"], row["content"]) for row in rows] == [
+        ("user", "synthetic prompt"), ("assistant", "native completed answer"),
+    ]
+    assert len(request_receipts) == 1
+
+    repeat = mcp_server._reconcile_completed_mcp_turn(
+        conversation_id=conversation,
+        request_id="mcp-synthetic-request",
+        baseline_message_id=0,
+        prompt_text="synthetic prompt",
+        response=completed,
+    )
+    assert repeat["status"] == "already_persisted"
+    with manager._get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (conversation,)
+        ).fetchone()[0] == 2
+
+    mismatched = mcp_server._reconcile_completed_mcp_turn(
+        conversation_id=conversation,
+        request_id="different-request",
+        baseline_message_id=0,
+        prompt_text="synthetic prompt",
+        response={**completed, "response_text": "unrelated response"},
+    )
+    assert mismatched["status"] == "checkpoint_conflict"
+    assert mismatched["reconciliation_required"] is True
+
+
+def test_mcp_sqlite_refuses_cross_thread_receipt(monkeypatch, tmp_path):
+    from app.conversation import ConversationManager
+
+    path = tmp_path / "conversations.db"
+    manager = ConversationManager(db_path=str(path))
+    conversation = manager.new_conversation(conversation_id="scope-bound")
+    with manager._get_conn() as conn:
+        conn.execute(
+            "UPDATE conversations SET thread_id=? WHERE id=?",
+            ("remote-thread-owned", conversation),
+        )
+        conn.commit()
+    monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
+    receipt = mcp_server._reconcile_completed_mcp_turn(
+        conversation_id=conversation,
+        request_id="request-foreign-thread",
+        baseline_message_id=0,
+        prompt_text="synthetic prompt",
+        response={
+            "ok": True,
+            "status": "completed",
+            "response_text": "unrelated thread response",
+            "remote_chat_id": "foreign-thread",
+        },
+    )
+    assert receipt["status"] == "remote_thread_conflict"
+    assert receipt["reconciliation_required"] is True
+    with manager._get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (conversation,)
+        ).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("unsafe", [
+    {"ok": True, "status": "completed", "response_text": "unsafe", "quarantined": True},
+    {"ok": True, "status": "completed", "response_text": "unsafe",
+     "output_integrity": {"quarantine_required": True}},
+    {"ok": False, "status": "error", "response_text": "unsafe"},
+])
+def test_mcp_sqlite_rejects_quarantined_or_failed_turns(monkeypatch, tmp_path, unsafe):
+    from app.conversation import ConversationManager
+
+    path = tmp_path / "conversations.db"
+    manager = ConversationManager(db_path=str(path))
+    conversation = manager.new_conversation(conversation_id="mcp-unsafe")
+    monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
+    receipt = mcp_server._reconcile_completed_mcp_turn(
+        conversation_id=conversation,
+        request_id="mcp-unsafe-request",
+        baseline_message_id=0,
+        prompt_text="synthetic prompt",
+        response=unsafe,
+    )
+    assert receipt["status"] != "sqlite_committed"
+    with manager._get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (conversation,)
+        ).fetchone()[0] == 0
