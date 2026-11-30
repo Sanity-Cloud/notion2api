@@ -6,7 +6,7 @@ import sqlite3
 import uuid
 from typing import Any, Dict, List, Optional
 
-from app.account_scope import canonical_account_key
+from app.account_scope import account_key_matches, canonical_account_key
 from app.compression_observability import (
     log_compression_warning,
     record_compression_event,
@@ -1308,18 +1308,6 @@ class ConversationManager:
             request_key = str(request_id or "").strip()
             prompt_hash = hashlib.sha256(user_prompt.encode("utf-8")).hexdigest()
             reply_hash = hashlib.sha256(assistant_reply.encode("utf-8")).hexdigest()
-            if request_key:
-                existing_receipt = conn.execute(
-                    """SELECT conversation_id, prompt_sha256, reply_sha256, round_index
-                    FROM mcp_chat_turn_receipts WHERE request_id=?""",
-                    (request_key,),
-                ).fetchone()
-                if existing_receipt:
-                    if (existing_receipt["conversation_id"] != conversation_id
-                        or existing_receipt["prompt_sha256"] != prompt_hash
-                        or existing_receipt["reply_sha256"] != reply_hash):
-                        raise ValueError("Chat request_id already belongs to a different turn")
-                    return int(existing_receipt["round_index"])
             conv_row = conn.execute(
                 """SELECT id, next_round_index, COALESCE(thread_id, '') AS thread_id,
                           COALESCE(account_key, '') AS account_key,
@@ -1335,6 +1323,12 @@ class ConversationManager:
                 for field in ('account_key', 'workspace_id', 'user_id')
             ):
                 raise ValueError('Conversation account binding is missing')
+            if require_bound_scope and not account_key_matches(
+                conv_row['account_key'],
+                workspace_id=conv_row['workspace_id'],
+                user_id=conv_row['user_id'],
+            ):
+                raise ValueError('Conversation account binding is inconsistent')
             if expected_remote_thread_id is not None:
                 stored_thread = str(conv_row['thread_id'] or '').strip()
                 supplied_thread = str(expected_remote_thread_id or '').strip()
@@ -1342,15 +1336,32 @@ class ConversationManager:
                     raise ValueError('Conversation authoritative remote thread is missing')
                 if stored_thread and supplied_thread != stored_thread:
                     raise ValueError('Conversation remote thread binding mismatch')
-                if require_bound_scope and not stored_thread and supplied_thread:
-                    # First native thread association is part of the same
-                    # transaction as the SQLite checkpoint and completed turn.
-                    conn.execute(
-                        """UPDATE conversations
-                           SET thread_id=?, account_binding_status='thread_bound'
-                           WHERE id=? AND COALESCE(thread_id, '')=''""",
-                        (supplied_thread, conversation_id),
-                    )
+            # A repeated receipt may skip the checkpoint only after all
+            # current account and native-thread authorization gates pass.
+            if request_key:
+                existing_receipt = conn.execute(
+                    """SELECT conversation_id, prompt_sha256, reply_sha256, round_index
+                    FROM mcp_chat_turn_receipts WHERE request_id=?""",
+                    (request_key,),
+                ).fetchone()
+                if existing_receipt:
+                    if (existing_receipt["conversation_id"] != conversation_id
+                        or existing_receipt["prompt_sha256"] != prompt_hash
+                        or existing_receipt["reply_sha256"] != reply_hash):
+                        raise ValueError("Chat request_id already belongs to a different turn")
+                    return int(existing_receipt["round_index"])
+            if (
+                require_bound_scope and expected_remote_thread_id is not None
+                and not stored_thread and supplied_thread
+            ):
+                # First native association and the checkpoint/turn are one
+                # SQLite transaction, including rollback on any later error.
+                conn.execute(
+                    """UPDATE conversations
+                       SET thread_id=?, account_binding_status='thread_bound'
+                       WHERE id=? AND COALESCE(thread_id, '')=''""",
+                    (supplied_thread, conversation_id),
+                )
             if expected_baseline_message_id is not None:
                 latest = conn.execute(
                     'SELECT COALESCE(MAX(id),0) FROM messages WHERE conversation_id=?',

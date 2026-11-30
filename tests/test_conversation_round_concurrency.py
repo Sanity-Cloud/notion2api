@@ -149,6 +149,58 @@ def test_atomic_mcp_checkpoint_rejects_missing_account_or_remote_scope(tmp_path)
         ).fetchone()[0] == 0
 
 
+def test_matching_request_receipt_must_still_pass_account_and_thread_gates(tmp_path):
+    from app.conversation import ConversationManager
+
+    manager = ConversationManager(db_path=str(tmp_path / "receipt-auth.db"))
+    cid = manager.new_conversation(
+        conversation_id="receipt-current-authorization",
+        workspace_id="test-space", user_id="test-user",
+    )
+    prompt, reply, request_id, remote = "prompt", "reply", "stable-request-id", "native-thread"
+    original = manager.persist_round(
+        cid, prompt, reply, request_id=request_id,
+        expected_baseline_message_id=0,
+        expected_remote_thread_id=remote,
+        require_bound_scope=True,
+    )
+    assert original == 0
+    assert manager.persist_round(
+        cid, prompt, reply, request_id=request_id,
+        expected_baseline_message_id=0,
+        expected_remote_thread_id=remote,
+        require_bound_scope=True,
+    ) == original
+
+    with pytest.raises(ValueError, match="remote thread"):
+        manager.persist_round(
+            cid, prompt, reply, request_id=request_id,
+            expected_baseline_message_id=0,
+            expected_remote_thread_id="foreign-native-thread",
+            require_bound_scope=True,
+        )
+    with manager._get_conn() as conn:
+        conn.execute(
+            "UPDATE conversations SET account_key='foreign:account' WHERE id=?",
+            (cid,),
+        )
+        conn.commit()
+    with pytest.raises(ValueError, match="account binding"):
+        manager.persist_round(
+            cid, prompt, reply, request_id=request_id,
+            expected_baseline_message_id=0,
+            expected_remote_thread_id=remote,
+            require_bound_scope=True,
+        )
+    with manager._get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (cid,)
+        ).fetchone()[0] == 2
+        assert conn.execute(
+            "SELECT COUNT(*) FROM mcp_chat_turn_receipts WHERE conversation_id=?", (cid,)
+        ).fetchone()[0] == 1
+
+
 def test_first_thread_binding_rolls_back_with_stale_checkpoint(tmp_path):
     from app.conversation import ConversationManager
 
