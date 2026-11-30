@@ -1991,6 +1991,40 @@ def test_clean_backend_output_remains_completed():
     assert result["quarantined"] is False
 
 
+def test_completed_native_job_reports_sqlite_durability_separately(monkeypatch):
+    job = {
+        "request_id": "native-accepted-but-sqlite-conflicted",
+        "job_id": "native-accepted-but-sqlite-conflicted",
+        "status": "completed",
+        "model": "terra",
+        "response_text": "native answer",
+        "response": {"ok": True, "status": "completed", "response_text": "native answer",
+                     "durable_persisted": False,
+                     "local_persistence_status": "remote_thread_conflict",
+                     "reconciliation_required": True},
+        "retry_safe": False,
+        "reconciliation_required": True,
+        "durable_persisted": False,
+        "local_persistence_status": "remote_thread_conflict",
+    }
+    monkeypatch.setattr(mcp_server, "_load_chat_job", lambda _rid: job)
+    monkeypatch.setattr(mcp_server, "_CHAT_JOB_TASKS", {})
+    monkeypatch.setattr(
+        mcp_server, "_refresh_and_persist_chat_job_health", lambda *args, **kwargs: None
+    )
+    result = mcp_server._chat_job_output(
+        job["request_id"], include_response=True, increment_poll=False
+    )
+    assert result.found
+    assert result.status == "completed"
+    assert result.durable_persisted is False
+    assert result.local_persistence_status == "remote_thread_conflict"
+    assert result.reconciliation_required is True
+    assert result.retry_safe is False
+    assert result.response is not None
+    assert result.response["durable_persisted"] is False
+
+
 def test_legacy_completed_job_is_demoted_and_hidden_on_poll(monkeypatch):
     text = _recursive_contaminated_text()
     job = {
@@ -2485,6 +2519,9 @@ def test_mcp_completion_job_commits_native_turn_to_sqlite(monkeypatch, tmp_path)
     assert result["ok"] is True
     assert result["response_text"] == "native response"
     assert result["raw"]["sqlite_turn_reconciliation"]["status"] == "sqlite_committed"
+    assert result["durable_persisted"] is True
+    assert result["local_persistence_status"] == "sqlite_committed"
+    assert result["reconciliation_required"] is False
     with manager._get_conn() as conn:
         rows = conn.execute(
             "SELECT role, content FROM messages WHERE conversation_id=? ORDER BY id",
@@ -2548,6 +2585,9 @@ def test_native_completion_stabilizes_thread_binding_without_second_send(monkeyp
     ))
     receipt = result["raw"]["sqlite_turn_reconciliation"]
     assert result["status"] == "completed"
+    assert result["durable_persisted"] is True
+    assert result["local_persistence_status"] == "sqlite_committed"
+    assert result["reconciliation_required"] is False
     assert receipt["status"] == "sqlite_committed"
     assert receipt["local_reconciliation_rechecks"] == 1
     assert native_calls["count"] == 1
@@ -2598,6 +2638,11 @@ def test_native_completion_persistent_thread_conflict_remains_fenced(monkeypatch
         wait_seconds=0, baseline_message_id=0,
     ))
     receipt = result["raw"]["sqlite_turn_reconciliation"]
+    assert result["status"] == "completed"  # Native accepted, not local durable success
+    assert result["durable_persisted"] is False
+    assert result["local_persistence_status"] == "remote_thread_conflict"
+    assert result["reconciliation_required"] is True
+    assert "Do not resubmit" in result["poll_hint"]
     assert receipt["status"] == "remote_thread_conflict"
     assert receipt["reconciliation_required"] is True
     assert receipt["local_reconciliation_rechecks"] == 4

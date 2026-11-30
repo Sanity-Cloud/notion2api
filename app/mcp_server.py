@@ -293,7 +293,10 @@ class ChatOutput(BaseModel):
     session_name: str | None = Field(default=None, description="Normalized MCP session name. Omitted and legacy 'op' names are generated.")
     conversation_id: str | None = Field(default=None, description="Stable Notion2API conversation id used for the request.")
     session_created: bool | None = Field(default=None, description="True when the wrapper created a new MCP conversation binding.")
-    status: str = Field(default="completed", description="MCP wrapper job status: completed, indeterminate_output, pending, running, error, stale, or cancelled.")
+    status: str = Field(default="completed", description="Native provider job status, not a guarantee that local SQLite persistence succeeded.")
+    durable_persisted: bool = Field(default=False, description="True only when the local SQLite user/assistant turn is confirmed persisted.")
+    local_persistence_status: str = Field(default="not_confirmed", description="Independent SQLite reconciliation outcome for the native response.")
+    reconciliation_required: bool = Field(default=False, description="True when the native reply completed but its local SQLite turn requires reconciliation.")
     request_id: str | None = Field(default=None, description="Idempotency key used to deduplicate or poll this MCP chat request.")
     job_id: str | None = Field(default=None, description="Pollable job id. Currently identical to request_id.")
     retry_safe: bool = Field(default=False, description="True when retrying with the same request_id is safe and will not resubmit.")
@@ -518,8 +521,10 @@ class ChatJobOutput(BaseModel):
     )
     reconciliation_required: bool = Field(
         default=False,
-        description="Whether the local tracker lacks a confirmed terminal upstream outcome and must be reconciled before replacement work.",
+        description="Whether the upstream outcome or the local SQLite turn requires reconciliation; never resend the native request blindly.",
     )
+    durable_persisted: bool = Field(default=False, description="True only when the completed turn is confirmed in the local conversation SQLite database.")
+    local_persistence_status: str = Field(default="not_confirmed", description="Separate local SQLite persistence status; native completion is not durable persistence.")
     cancellation_state: str = Field(
         default="",
         description="Cancellation lifecycle state. Local cancellation is not treated as upstream cancellation acknowledgement.",
@@ -3089,6 +3094,9 @@ def _chat_output_from_local_turn(
         "conversation_id": str(job.get("conversation_id") or ""),
         "session_created": bool(job.get("session_created")),
         "status": "completed",
+        "durable_persisted": True,
+        "local_persistence_status": "sqlite_checkpoint",
+        "reconciliation_required": False,
         "request_id": str(job.get("request_id") or ""),
         "job_id": str(job.get("job_id") or job.get("request_id") or ""),
         "retry_safe": False,
@@ -3145,6 +3153,8 @@ def _complete_chat_job_from_local_turn(
     completed["cancel_recommended"] = False
     completed["retry_safe"] = False
     completed["reconciliation_required"] = False
+    completed["durable_persisted"] = True
+    completed["local_persistence_status"] = "sqlite_checkpoint"
     completed["upstream_execution_state"] = "terminal"
     if response.get("error"):
         completed["error"] = str(response["error"])
@@ -3605,6 +3615,20 @@ async def _run_chat_completion_job(
                         prompt_text=prompt_text,
                         response=output,
                     )
+                    persistence_status = str(receipt.get("status") or "not_confirmed")
+                    output["local_persistence_status"] = persistence_status
+                    output["durable_persisted"] = persistence_status in {
+                        "sqlite_committed", "already_persisted"
+                    }
+                    output["reconciliation_required"] = bool(
+                        receipt.get("reconciliation_required")
+                    )
+                    if output["reconciliation_required"]:
+                        output["poll_hint"] = (
+                            "Native reply completed, but SQLite persistence requires "
+                            "reconciliation. Do not resubmit the native request. "
+                            "Use get_chat_job and get_messages."
+                        )
                     raw = output.get("raw")
                     output["raw"] = {
                         **(raw if isinstance(raw, dict) else {}),
@@ -3794,6 +3818,10 @@ def _finalize_chat_job(request_id: str, task: asyncio.Task[dict[str, Any]]) -> N
             sqlite_receipt = raw_response.get("sqlite_turn_reconciliation")
             if isinstance(sqlite_receipt, dict):
                 job["sqlite_turn_reconciliation"] = sqlite_receipt
+                job["durable_persisted"] = bool(response.get("durable_persisted"))
+                job["local_persistence_status"] = str(
+                    response.get("local_persistence_status") or "not_confirmed"
+                )
                 if sqlite_receipt.get("reconciliation_required"):
                     job["reconciliation_required"] = True
             job["response_text"] = _job_response_text(response)
@@ -4440,6 +4468,8 @@ def _chat_job_output(
         cancel_recommended=bool(job.get("cancel_recommended")),
         retry_safe=retry_safe and not reconciliation_required,
         reconciliation_required=reconciliation_required,
+        durable_persisted=bool(job.get("durable_persisted")),
+        local_persistence_status=str(job.get("local_persistence_status") or "not_confirmed"),
         cancellation_state=str(job.get("cancellation_state") or ""),
         upstream_execution_state=str(job.get("upstream_execution_state") or ""),
         cancel_requested_at=int(job.get("cancel_requested_at") or 0),
