@@ -1,11 +1,12 @@
 import datetime
+import hashlib
 import os
 import re
 import sqlite3
 import uuid
 from typing import Any, Dict, List, Optional
 
-from app.account_scope import canonical_account_key
+from app.account_scope import account_key_matches, canonical_account_key
 from app.compression_observability import (
     log_compression_warning,
     record_compression_event,
@@ -283,6 +284,22 @@ class ConversationManager:
                     SELECT 1 FROM messages WHERE messages.conversation_id = conversations.id
                   )
                 """
+            )
+            # Additive migration; older release code safely ignores this table.
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS mcp_chat_turn_receipts (
+                    request_id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    prompt_sha256 TEXT NOT NULL,
+                    reply_sha256 TEXT NOT NULL,
+                    round_index INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                )"""
+            )
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_mcp_chat_turn_receipts_conversation
+                   ON mcp_chat_turn_receipts(conversation_id, round_index)"""
             )
             conn.commit()
 
@@ -1269,6 +1286,11 @@ class ConversationManager:
         user_prompt: str,
         assistant_reply: str,
         assistant_thinking: str = "",
+        *,
+        request_id: str | None = None,
+        expected_baseline_message_id: int | None = None,
+        expected_remote_thread_id: str | None = None,
+        require_bound_scope: bool = False,
     ) -> int:
         """
         Persist one complete user/assistant turn and advance round index.
@@ -1283,12 +1305,75 @@ class ConversationManager:
             # processes from reading the same next_round_index before either
             # increments it.
             conn.execute("BEGIN IMMEDIATE")
+            request_key = str(request_id or "").strip()
+            prompt_hash = hashlib.sha256(user_prompt.encode("utf-8")).hexdigest()
+            reply_hash = hashlib.sha256(assistant_reply.encode("utf-8")).hexdigest()
             conv_row = conn.execute(
-                "SELECT id, next_round_index FROM conversations WHERE id = ?",
+                """SELECT id, next_round_index, COALESCE(thread_id, '') AS thread_id,
+                          COALESCE(account_key, '') AS account_key,
+                          COALESCE(workspace_id, '') AS workspace_id,
+                          COALESCE(user_id, '') AS user_id
+                   FROM conversations WHERE id = ?""",
                 (conversation_id,),
             ).fetchone()
             if not conv_row:
                 raise ValueError(f"Conversation ID '{conversation_id}' does not exist.")
+            if require_bound_scope and not all(
+                str(conv_row[field] or '').strip()
+                for field in ('account_key', 'workspace_id', 'user_id')
+            ):
+                raise ValueError('Conversation account binding is missing')
+            if require_bound_scope and not account_key_matches(
+                conv_row['account_key'],
+                workspace_id=conv_row['workspace_id'],
+                user_id=conv_row['user_id'],
+            ):
+                raise ValueError('Conversation account binding is inconsistent')
+            if expected_remote_thread_id is not None:
+                stored_thread = str(conv_row['thread_id'] or '').strip()
+                supplied_thread = str(expected_remote_thread_id or '').strip()
+                if require_bound_scope and not supplied_thread:
+                    raise ValueError('Conversation authoritative remote thread is missing')
+                if stored_thread and supplied_thread != stored_thread:
+                    raise ValueError('Conversation remote thread binding mismatch')
+            # A repeated receipt may skip the checkpoint only after all
+            # current account and native-thread authorization gates pass.
+            if request_key:
+                existing_receipt = conn.execute(
+                    """SELECT conversation_id, prompt_sha256, reply_sha256, round_index
+                    FROM mcp_chat_turn_receipts WHERE request_id=?""",
+                    (request_key,),
+                ).fetchone()
+                if existing_receipt:
+                    if (existing_receipt["conversation_id"] != conversation_id
+                        or existing_receipt["prompt_sha256"] != prompt_hash
+                        or existing_receipt["reply_sha256"] != reply_hash):
+                        raise ValueError("Chat request_id already belongs to a different turn")
+                    if require_bound_scope and not str(conv_row['thread_id'] or '').strip():
+                        # The receipt schema predates native-thread provenance.
+                        # Never guess which remote thread an orphaned receipt owns.
+                        raise ValueError('Conversation receipt lacks native thread binding')
+                    return int(existing_receipt["round_index"])
+            if (
+                require_bound_scope and expected_remote_thread_id is not None
+                and not stored_thread and supplied_thread
+            ):
+                # First native association and the checkpoint/turn are one
+                # SQLite transaction, including rollback on any later error.
+                conn.execute(
+                    """UPDATE conversations
+                       SET thread_id=?, account_binding_status='thread_bound'
+                       WHERE id=? AND COALESCE(thread_id, '')=''""",
+                    (supplied_thread, conversation_id),
+                )
+            if expected_baseline_message_id is not None:
+                latest = conn.execute(
+                    'SELECT COALESCE(MAX(id),0) FROM messages WHERE conversation_id=?',
+                    (conversation_id,),
+                ).fetchone()
+                latest_id = int(latest[0] or 0) if latest else 0
+                if latest_id != max(0, int(expected_baseline_message_id)):
+                    raise ValueError('Conversation message checkpoint conflict')
 
             round_index = int(conv_row["next_round_index"] or 0)
             created_at = int(datetime.datetime.now().timestamp())
@@ -1347,6 +1432,13 @@ class ConversationManager:
                 "UPDATE conversations SET next_round_index = ? WHERE id = ?",
                 (round_index + 1, conversation_id),
             )
+            if request_key:
+                conn.execute(
+                    """INSERT INTO mcp_chat_turn_receipts
+                    (request_id, conversation_id, prompt_sha256, reply_sha256,
+                     round_index, created_at) VALUES (?, ?, ?, ?, ?, ?)""",
+                    (request_key, conversation_id, prompt_hash, reply_hash, round_index, created_at),
+                )
             conn.commit()
 
         return round_index

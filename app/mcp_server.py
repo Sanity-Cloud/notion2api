@@ -5,6 +5,7 @@ import copy
 import contextlib
 import asyncio
 import hashlib
+import importlib
 import json
 import logging
 import os
@@ -14,12 +15,14 @@ import threading
 import time
 import uuid
 import zlib
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Annotated, Literal
 
 import httpx
 from pydantic import BaseModel, Field
 
+from app.account_scope import account_key_matches
 from app.attachments.normalizer import validate_chat_messages, validate_prompt_text
 from app.model_registry import get_model_route_resolution
 from app.file_discovery_routing import (
@@ -2358,6 +2361,19 @@ def _job_response_text(response: dict[str, Any] | None) -> str:
     return ""
 
 
+def _completed_job_response_text(job: dict[str, Any]) -> str:
+    """Read completed visible output without projecting quarantined content."""
+    response = job.get("response")
+    response_dict = response if isinstance(response, dict) else {}
+    for item in (job, response_dict):
+        integrity = item.get("output_integrity")
+        if item.get("quarantined") or (
+            isinstance(integrity, dict) and integrity.get("quarantine_required")
+        ):
+            return ""
+    return _job_response_text(job) or _job_response_text(response_dict)
+
+
 def _normalize_terminal_output(
     response: dict[str, Any],
     *,
@@ -2382,6 +2398,9 @@ def _normalize_terminal_output(
     )
     if upstream_quarantined and isinstance(upstream_receipt, dict):
         receipt = dict(upstream_receipt)
+        # A trusted upstream quarantine flag wins over a contradictory or
+        # incomplete integrity receipt. Never downgrade the stronger signal.
+        receipt["quarantine_required"] = True
     else:
         if upstream_quarantined:
             additional_reasons = tuple(additional_reasons) + ("upstream_quarantine",)
@@ -2980,19 +2999,32 @@ def _completed_turn_after_checkpoint(
                 """,
                 (clean_id, max(0, int(baseline_message_id or 0))),
             ).fetchall()
-            conversation = conn.execute(
-                "SELECT COALESCE(thread_id, ''), COALESCE(thread_model, '') "
-                "FROM conversations WHERE id = ?",
-                (clean_id,),
-            ).fetchone()
+            try:
+                conversation = conn.execute(
+                    """SELECT COALESCE(thread_id, ''), COALESCE(thread_model, ''),
+                              COALESCE(account_key, ''), COALESCE(workspace_id, ''),
+                              COALESCE(user_id, '')
+                       FROM conversations WHERE id=?""",
+                    (clean_id,),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                # Legacy read-only DBs can still prove a completed turn, but
+                # cannot establish sufficient account scope for new MCP writes.
+                conversation = conn.execute(
+                    "SELECT COALESCE(thread_id, ''), COALESCE(thread_model, '') "
+                    "FROM conversations WHERE id=?",
+                    (clean_id,),
+                ).fetchone()
     except Exception:
         return None
 
     saw_user = False
+    latest_user_prompt = ""
     for row in rows:
         role = str(row["role"] or "").strip().lower()
         if role == "user":
             saw_user = True
+            latest_user_prompt = str(row["content"] or "")
             continue
         if role != "assistant" or not saw_user:
             continue
@@ -3002,11 +3034,19 @@ def _completed_turn_after_checkpoint(
             continue
         return {
             "assistant_message_id": int(row["id"]),
+            "user_prompt": latest_user_prompt,
             "response_text": content,
             "thinking": thinking,
             "created_at": int(row["created_at"] or 0),
             "remote_chat_id": str(conversation[0] or "") if conversation else "",
             "actual_model": str(conversation[1] or "") if conversation else "",
+            "account_bound": bool(
+                conversation and len(conversation) >= 5
+                and account_key_matches(
+                    conversation[2], workspace_id=conversation[3],
+                    user_id=conversation[4],
+                )
+            ),
         }
     return None
 
@@ -3175,19 +3215,49 @@ def _active_job_for_conversation(
     return None
 
 
+@contextlib.contextmanager
+def _interprocess_chat_claim_lock(path: Path):
+    """Serialize admission across MCP processes sharing the durable job ledger."""
+    storage = _chat_job_storage_path(path)
+    lock_path = storage.with_name(storage.name + ".claim.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as handle:
+        # Windows denies reads of a byte locked by another process, so never
+        # inspect the marker before acquiring its exclusive byte lock.
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"1")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            # fcntl is Unix-only; avoid eagerly importing it on Windows.
+            fcntl = importlib.import_module("fcntl")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def _claim_chat_job_task(
     job: dict[str, Any],
     task_factory: Any,
     *,
     path: Path = DEFAULT_CHAT_JOB_STATE_PATH,
 ) -> tuple[str, dict[str, Any], Any, str]:
-    """Atomically reserve one active turn for a conversation in this MCP process.
+    """Reserve a durable turn before dispatch, including cross-process locking.
 
-    Returns ``(status, record, task, conflict_request_id)`` where status is one
-    of ``claimed``, ``existing``, ``request_id_conflict``, ``conflict``, or
-    ``stale_conflict``. A request ID remains bound to its original conversation.
-    The durable job claim is persisted before task creation, and admission
-    remains inside one process-local critical section.
+    A request ID remains bound to its original conversation. Never replay
+    an active or uncertain job, including after a process restart.
     """
 
     request_id = _normalize_request_id(str(job.get("request_id") or ""))
@@ -3195,7 +3265,11 @@ def _claim_chat_job_task(
     if not conversation_id:
         raise ValueError("conversation_id is required for chat job admission")
 
-    with _CHAT_JOB_STATE_MUTEX:
+    with _interprocess_chat_claim_lock(path), _CHAT_JOB_STATE_MUTEX:
+        # A different process can update the ledger within one filesystem
+        # timestamp tick; admission must not trust the process-local cache.
+        storage_key = str(_chat_job_storage_path(path).resolve())
+        _CHAT_JOB_STATE_CACHE.pop(storage_key, None)
         state = _load_chat_job_state(path)
         jobs = state.setdefault("jobs", {})
         existing = jobs.get(request_id)
@@ -3295,6 +3369,114 @@ def _claim_chat_job_task(
         return "claimed", running_job, task, ""
 
 
+@lru_cache(maxsize=8)
+def _mcp_conversation_manager(db_path: str) -> Any:
+    from app.conversation import ConversationManager
+
+    return ConversationManager(db_path=db_path)
+
+
+def _reconcile_completed_mcp_turn(
+    *,
+    conversation_id: str,
+    request_id: str,
+    baseline_message_id: int,
+    prompt_text: str,
+    response: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist a completed native reply locally without submitting it again."""
+    if not response.get("ok") or response.get("status") != "completed":
+        return {"status": "not_completed", "reconciliation_required": False}
+    integrity = response.get("output_integrity")
+    if response.get("quarantined") or (
+        isinstance(integrity, dict) and integrity.get("quarantine_required")
+    ):
+        return {"status": "quarantined", "reconciliation_required": False}
+    reply = str(response.get("response_text") or "")
+    if not prompt_text or not reply.strip():
+        return {"status": "missing_turn_text", "reconciliation_required": True}
+    previous = _completed_turn_after_checkpoint(conversation_id, baseline_message_id)
+    if previous is not None:
+        remote_id = str(
+            response.get("remote_chat_id") or response.get("notion_thread_id") or ""
+        ).strip()
+        prior_remote_id = str(previous.get("remote_chat_id") or "").strip()
+        if not previous.get("account_bound"):
+            return {"status": "account_binding_missing", "reconciliation_required": True}
+        if prior_remote_id and remote_id != prior_remote_id:
+            return {"status": "remote_thread_conflict", "reconciliation_required": True}
+        if (str(previous.get("user_prompt") or "") == prompt_text
+            and str(previous.get("response_text") or "") == reply):
+            if not prior_remote_id or not remote_id:
+                return {"status": "remote_thread_unbound", "reconciliation_required": True}
+            return {"status": "already_persisted", "reconciliation_required": False}
+        return {"status": "checkpoint_conflict", "reconciliation_required": True}
+    path = _local_conversation_db_path()
+    if not path.is_file():
+        return {"status": "database_missing", "reconciliation_required": True}
+    try:
+        manager = _mcp_conversation_manager(str(path))
+        if not manager.conversation_exists(conversation_id):
+            return {"status": "conversation_missing", "reconciliation_required": True}
+        remote_id = str(
+            response.get("remote_chat_id") or response.get("notion_thread_id") or ""
+        ).strip()
+        with manager._get_conn() as conn:
+            bound = conn.execute(
+                "SELECT COALESCE(thread_id, '') FROM conversations WHERE id=?",
+                (conversation_id,),
+            ).fetchone()
+        if bound and bound[0] and str(bound[0]) != remote_id:
+            return {"status": "remote_thread_conflict", "reconciliation_required": True}
+        manager.persist_round(
+            conversation_id,
+            prompt_text,
+            reply,
+            request_id=request_id,
+            expected_baseline_message_id=baseline_message_id,
+            expected_remote_thread_id=remote_id,
+            require_bound_scope=True,
+        )
+        readback = _completed_turn_after_checkpoint(conversation_id, baseline_message_id)
+        if readback is None or str(readback.get("response_text") or "") != reply:
+            return {"status": "readback_mismatch", "reconciliation_required": True}
+        return {"status": "sqlite_committed", "reconciliation_required": False}
+    except Exception as exc:
+        # Preserve native success separately from the local commit outcome.
+        # Do not put exception text or private message content in telemetry.
+        if isinstance(exc, ValueError):
+            error_label = str(exc).lower()
+            if "checkpoint" in error_label:
+                status = "checkpoint_conflict"
+            elif "account binding" in error_label:
+                status = "account_binding_missing"
+            elif "remote thread" in error_label:
+                status = "remote_thread_conflict"
+            elif "request_id" in error_label:
+                status = "request_receipt_conflict"
+            else:
+                status = "sqlite_validation_error"
+        elif isinstance(exc, sqlite3.OperationalError) and any(
+            term in str(exc).lower() for term in ("locked", "busy")
+        ):
+            status = "sqlite_busy"
+        elif isinstance(exc, sqlite3.IntegrityError):
+            status = "sqlite_integrity_error"
+        else:
+            status = "sqlite_write_failed"
+        logger.error(
+            "Local MCP conversation persistence requires reconciliation",
+            extra={"request_info": {
+                "event": "mcp_sqlite_turn_persist_failed",
+                "error_class": type(exc).__name__,
+                "reconciliation_status": status,
+                "conversation_id": conversation_id,
+                "request_id": request_id,
+            }},
+        )
+        return {"status": status, "reconciliation_required": True}
+
+
 async def _run_chat_completion_job(
     *,
     client: Notion2APIClient,
@@ -3366,7 +3548,7 @@ async def _run_chat_completion_job(
                         )
                 data = dict(data)
                 data["request_metadata"] = dict(payload.get("metadata") or {})
-                return _chat_output_from_backend(
+                output = _chat_output_from_backend(
                     data=data,
                     client=client,
                     model=model,
@@ -3376,6 +3558,25 @@ async def _run_chat_completion_job(
                     request_id=request_id,
                     wait_seconds=wait_seconds,
                 )
+                if output.get("ok") and output.get("status") == "completed":
+                    messages = payload.get("messages")
+                    prompt_text = _prompt_text_from_messages(
+                        messages if isinstance(messages, list) else []
+                    ) or str(payload.get("prompt") or "")
+                    receipt = await asyncio.to_thread(
+                        _reconcile_completed_mcp_turn,
+                        conversation_id=conversation_id,
+                        request_id=request_id,
+                        baseline_message_id=baseline_message_id,
+                        prompt_text=prompt_text,
+                        response=output,
+                    )
+                    raw = output.get("raw")
+                    output["raw"] = {
+                        **(raw if isinstance(raw, dict) else {}),
+                        "sqlite_turn_reconciliation": receipt,
+                    }
+                return output
 
             turn = await asyncio.to_thread(
                 _completed_turn_after_checkpoint,
@@ -3556,6 +3757,11 @@ def _finalize_chat_job(request_id: str, task: asyncio.Task[dict[str, Any]]) -> N
             raw_response["attachment_provenance"] = provenance
             response["raw"] = raw_response
             job["response"] = response
+            sqlite_receipt = raw_response.get("sqlite_turn_reconciliation")
+            if isinstance(sqlite_receipt, dict):
+                job["sqlite_turn_reconciliation"] = sqlite_receipt
+                if sqlite_receipt.get("reconciliation_required"):
+                    job["reconciliation_required"] = True
             job["response_text"] = _job_response_text(response)
             job["output_integrity"] = response.get("output_integrity")
             job["quarantined"] = bool(response.get("quarantined"))
@@ -4546,7 +4752,7 @@ def _read_local_messages(session_name: str | None = None, conversation_id: str |
             for job in sorted(all_jobs.values(), key=lambda j: j.get("updated_at") or j.get("created_at") or 0, reverse=True):
                 if str(job.get("status")) == "completed" and not job.get("quarantined"):
                     if str(job.get("session_name")) == key or str(job.get("conversation_id")) == resolved_id:
-                        text = _job_response_text(job)
+                        text = _completed_job_response_text(job)
                         if text:
                             created_ts = int(job.get("updated_at") or job.get("created_at") or 0)
                             prompt_text = str(job.get("prompt") or "")
@@ -4600,7 +4806,7 @@ def _read_last_local_response(session_name: str | None = None, conversation_id: 
             for job in sorted(all_jobs.values(), key=lambda j: j.get("updated_at") or j.get("created_at") or 0, reverse=True):
                 if str(job.get("status")) == "completed" and not job.get("quarantined"):
                     if str(job.get("session_name")) == key or str(job.get("conversation_id")) == resolved_id:
-                        text = _job_response_text(job)
+                        text = _completed_job_response_text(job)
                         if text:
                             completed_job = (job, text)
                             break
