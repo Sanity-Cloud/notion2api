@@ -2397,6 +2397,9 @@ def _normalize_terminal_output(
     )
     if upstream_quarantined and isinstance(upstream_receipt, dict):
         receipt = dict(upstream_receipt)
+        # A trusted upstream quarantine flag wins over a contradictory or
+        # incomplete integrity receipt. Never downgrade the stronger signal.
+        receipt["quarantine_required"] = True
     else:
         if upstream_quarantined:
             additional_reasons = tuple(additional_reasons) + ("upstream_quarantine",)

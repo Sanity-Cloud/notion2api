@@ -1338,8 +1338,19 @@ class ConversationManager:
             if expected_remote_thread_id is not None:
                 stored_thread = str(conv_row['thread_id'] or '').strip()
                 supplied_thread = str(expected_remote_thread_id or '').strip()
+                if require_bound_scope and not supplied_thread:
+                    raise ValueError('Conversation authoritative remote thread is missing')
                 if stored_thread and supplied_thread != stored_thread:
                     raise ValueError('Conversation remote thread binding mismatch')
+                if require_bound_scope and not stored_thread and supplied_thread:
+                    # First native thread association is part of the same
+                    # transaction as the SQLite checkpoint and completed turn.
+                    conn.execute(
+                        """UPDATE conversations
+                           SET thread_id=?, account_binding_status='thread_bound'
+                           WHERE id=? AND COALESCE(thread_id, '')=''""",
+                        (supplied_thread, conversation_id),
+                    )
             if expected_baseline_message_id is not None:
                 latest = conn.execute(
                     'SELECT COALESCE(MAX(id),0) FROM messages WHERE conversation_id=?',

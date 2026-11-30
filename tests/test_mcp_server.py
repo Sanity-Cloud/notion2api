@@ -2467,6 +2467,7 @@ def test_mcp_completion_job_commits_native_turn_to_sqlite(monkeypatch, tmp_path)
                 "ok": True,
                 "status_code": 200,
                 "choices": [{"message": {"content": "native response"}}],
+                "model_metadata": {"notion_thread_id": "synthetic-native-thread"},
             }
 
     result = asyncio.run(mcp_server._run_chat_completion_job(
@@ -2505,6 +2506,7 @@ def test_mcp_sqlite_reconciles_completed_native_turn_without_resubmission(monkey
         "ok": True,
         "status": "completed",
         "response_text": "native completed answer",
+        "remote_chat_id": "synthetic-native-thread",
         "quarantined": False,
     }
 
@@ -2614,6 +2616,70 @@ def test_mcp_sqlite_checks_bound_thread_before_accepting_existing_turn(monkeypat
     )
     assert receipt["status"] == "remote_thread_conflict"
     assert receipt["reconciliation_required"] is True
+
+
+def test_mcp_sqlite_atomically_binds_first_authoritative_native_thread(monkeypatch, tmp_path):
+    from app.conversation import ConversationManager
+
+    path = tmp_path / "conversations.db"
+    manager = ConversationManager(db_path=str(path))
+    conversation = manager.new_conversation(
+        conversation_id="first-native-thread",
+        workspace_id="test-space", user_id="test-user",
+    )
+    monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
+    native = {"ok": True, "status": "completed", "response_text": "native answer",
+              "remote_chat_id": "trusted-native-thread"}
+    receipt = mcp_server._reconcile_completed_mcp_turn(
+        conversation_id=conversation, request_id="first-native-request",
+        baseline_message_id=0, prompt_text="native question", response=native,
+    )
+    assert receipt["status"] == "sqlite_committed"
+    with manager._get_conn() as conn:
+        row = conn.execute(
+            "SELECT thread_id, account_binding_status FROM conversations WHERE id=?",
+            (conversation,),
+        ).fetchone()
+        count = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (conversation,)
+        ).fetchone()[0]
+    assert tuple(row) == ("trusted-native-thread", "thread_bound")
+    assert count == 2
+
+    unbound = manager.new_conversation(
+        conversation_id="no-native-thread",
+        workspace_id="test-space", user_id="test-user",
+    )
+    rejected = mcp_server._reconcile_completed_mcp_turn(
+        conversation_id=unbound, request_id="request-without-native-thread",
+        baseline_message_id=0, prompt_text="question",
+        response={"ok": True, "status": "completed", "response_text": "answer"},
+    )
+    assert rejected == {"status": "remote_thread_conflict", "reconciliation_required": True}
+    with manager._get_conn() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(thread_id, '') FROM conversations WHERE id=?", (unbound,)
+        ).fetchone()
+        assert row[0] == ""
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (unbound,)
+        ).fetchone()[0] == 0
+
+
+def test_terminal_normalization_never_downgrades_explicit_upstream_quarantine():
+    payload = {
+        "ok": True, "status": "completed", "response_text": "quarantined text",
+        "quarantined": True,
+        "output_integrity": {"quarantine_required": False},
+    }
+    normalized, evidence = mcp_server._normalize_terminal_output(
+        payload, source="contradictory_quarantine_test",
+    )
+    assert normalized["quarantined"] is True
+    assert normalized["response_text"] == ""
+    assert normalized["status"] == "indeterminate_output"
+    assert normalized["output_integrity"]["quarantine_required"] is True
+    assert evidence is not None
 
 
 def test_mcp_sqlite_same_reply_but_different_user_turn_is_not_duplicate(monkeypatch, tmp_path):

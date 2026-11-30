@@ -149,6 +149,38 @@ def test_atomic_mcp_checkpoint_rejects_missing_account_or_remote_scope(tmp_path)
         ).fetchone()[0] == 0
 
 
+def test_first_thread_binding_rolls_back_with_stale_checkpoint(tmp_path):
+    from app.conversation import ConversationManager
+
+    manager = ConversationManager(db_path=str(tmp_path / "first-binding-rollback.db"))
+    conversation = manager.new_conversation(
+        conversation_id="first-thread-rollback",
+        workspace_id="test-space", user_id="test-user",
+    )
+    manager.persist_round(conversation, "prior user", "prior assistant")
+    with pytest.raises(ValueError, match="checkpoint conflict"):
+        manager.persist_round(
+            conversation, "new user", "new assistant",
+            request_id="stale-native-completion",
+            expected_baseline_message_id=0,
+            expected_remote_thread_id="native-thread-received-late",
+            require_bound_scope=True,
+        )
+    with manager._get_conn() as conn:
+        conv = conn.execute(
+            "SELECT COALESCE(thread_id, ''), next_round_index "
+            "FROM conversations WHERE id=?", (conversation,),
+        ).fetchone()
+        assert tuple(conv) == ("", 1)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (conversation,)
+        ).fetchone()[0] == 2
+        assert conn.execute(
+            "SELECT COUNT(*) FROM mcp_chat_turn_receipts WHERE conversation_id=?",
+            (conversation,),
+        ).fetchone()[0] == 0
+
+
 def test_request_correlated_sqlite_turn_is_atomic_and_idempotent(tmp_path):
     from app.conversation import ConversationManager
 
