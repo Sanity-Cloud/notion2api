@@ -3395,6 +3395,8 @@ def _reconcile_completed_mcp_turn(
     reply = str(response.get("response_text") or "")
     if not prompt_text or not reply.strip():
         return {"status": "missing_turn_text", "reconciliation_required": True}
+    if not str(response.get("remote_chat_id") or response.get("notion_thread_id") or "").strip():
+        return {"status": "remote_thread_unbound", "reconciliation_required": True}
     previous = _completed_turn_after_checkpoint(conversation_id, baseline_message_id)
     if previous is not None:
         remote_id = str(
@@ -3475,6 +3477,35 @@ def _reconcile_completed_mcp_turn(
             }},
         )
         return {"status": status, "reconciliation_required": True}
+
+
+async def _reconcile_completed_turn_after_native_acceptance(
+    *,
+    conversation_id: str,
+    request_id: str,
+    baseline_message_id: int,
+    prompt_text: str,
+    response: dict[str, Any],
+) -> dict[str, Any]:
+    """Retry only local SQLite binding stabilization; never replay native sends."""
+    params = {
+        "conversation_id": conversation_id,
+        "request_id": request_id,
+        "baseline_message_id": baseline_message_id,
+        "prompt_text": prompt_text,
+        "response": response,
+    }
+    receipt = await asyncio.to_thread(_reconcile_completed_mcp_turn, **params)
+    retries = 0
+    # A native thread can become canonical in SQLite shortly after its reply
+    # has completed. Only retry this recoverable local identity race.
+    for delay in (0.15, 0.45, 1.0, 1.6):
+        if receipt.get("status") != "remote_thread_conflict":
+            break
+        await asyncio.sleep(delay)
+        retries += 1
+        receipt = await asyncio.to_thread(_reconcile_completed_mcp_turn, **params)
+    return {**receipt, "local_reconciliation_rechecks": retries}
 
 
 async def _run_chat_completion_job(
@@ -3563,8 +3594,11 @@ async def _run_chat_completion_job(
                     prompt_text = _prompt_text_from_messages(
                         messages if isinstance(messages, list) else []
                     ) or str(payload.get("prompt") or "")
-                    receipt = await asyncio.to_thread(
-                        _reconcile_completed_mcp_turn,
+                    native_thread_id = _extract_remote_chat_id(data)
+                    if native_thread_id and not output.get("remote_chat_id"):
+                        output["remote_chat_id"] = native_thread_id
+                        output["notion_thread_id"] = native_thread_id
+                    receipt = await _reconcile_completed_turn_after_native_acceptance(
                         conversation_id=conversation_id,
                         request_id=request_id,
                         baseline_message_id=baseline_message_id,
