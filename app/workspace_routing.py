@@ -95,6 +95,61 @@ SANITYCLOUD_HQ = WorkspaceDefinition(
     deprecated=True,
 )
 
+# StCloud/SternCounty is an explicit opt-in route. Its IDs are corroborated by
+# the owner-provided Notion HAR and an independent authorized Notion API read.
+# Do not substitute the teamspace home page for adopted governance roots.
+STCLOUD_STERNCOUNTY_KEY = "stcloud-sterncounty"
+STCLOUD_STERNCOUNTY_WORKSPACE_ID = "bfbe8db4-6926-81f1-838f-0003e37dae19"
+STCLOUD_STERNCOUNTY_TEAMSPACE_ID = "427e8db4-6926-8161-8562-0042633e6187"
+_STERNCOUNTY_SELECTORS = frozenset(
+    {
+        STCLOUD_STERNCOUNTY_KEY,
+        "stcloud",
+        "sterncounty",
+        "stern county",
+        "stcloud sterncounty",
+        STCLOUD_STERNCOUNTY_WORKSPACE_ID,
+        STCLOUD_STERNCOUNTY_TEAMSPACE_ID,
+    }
+)
+_STERNCOUNTY_GOVERNANCE_ENV = (
+    "SANITYCLOUD_STERNCOUNTY_CONTRACT_VERSION",
+    "SANITYCLOUD_STERNCOUNTY_AUTHORITY_PAGE_ID",
+    "SANITYCLOUD_STERNCOUNTY_OUTPUT_PARENT_PAGE_ID",
+    "SANITYCLOUD_STERNCOUNTY_FEEDBACK_PARENT_PAGE_ID",
+)
+
+
+def _stcloud_sterncounty_definition() -> WorkspaceDefinition:
+    """Fail closed until owner-adopted StCloud governance destinations exist."""
+    values = {name: os.getenv(name, "").strip() for name in _STERNCOUNTY_GOVERNANCE_ENV}
+    missing = [name for name, value in values.items() if not value]
+    if missing:
+        raise ValueError(
+            "StCloud/SternCounty requires explicitly approved governance bindings: "
+            + ", ".join(missing)
+        )
+    return WorkspaceDefinition(
+        key=STCLOUD_STERNCOUNTY_KEY,
+        name="StCloud",
+        teamspace_name="SternCounty",
+        aliases=tuple(_STERNCOUNTY_SELECTORS),
+        contract=GovernanceContract(
+            version=values["SANITYCLOUD_STERNCOUNTY_CONTRACT_VERSION"],
+            workspace_id=STCLOUD_STERNCOUNTY_WORKSPACE_ID,
+            teamspace_id=STCLOUD_STERNCOUNTY_TEAMSPACE_ID,
+            authority_page_id=values["SANITYCLOUD_STERNCOUNTY_AUTHORITY_PAGE_ID"],
+            documented_output_parent_page_id=values[
+                "SANITYCLOUD_STERNCOUNTY_OUTPUT_PARENT_PAGE_ID"
+            ],
+            procedural_feedback_parent_page_id=values[
+                "SANITYCLOUD_STERNCOUNTY_FEEDBACK_PARENT_PAGE_ID"
+            ],
+        ).validated(),
+        authoritative=False,
+    )
+
+
 KNOWN_WORKSPACES = (SANITY_MANAGEMENT, SANITY_MONKEY, SANITYCLOUD_HQ)
 DEFAULT_WORKSPACES = (SANITY_MONKEY,)
 
@@ -107,6 +162,8 @@ def resolve_workspace_definition(selector: Any) -> WorkspaceDefinition:
     normalized = _normalize(selector)
     if not normalized:
         raise ValueError("A workspace selector is required")
+    if normalized in {_normalize(value) for value in _STERNCOUNTY_SELECTORS}:
+        return _stcloud_sterncounty_definition()
     matches = [
         item
         for item in KNOWN_WORKSPACES
@@ -169,6 +226,10 @@ def expand_accounts_for_workspaces(
         for source in accounts:
             account = dict(source)
             raw_workspace_keys = account.get("workspace_keys")
+            # A recorded workspace membership never authorizes forwarding every
+            # browser credential to a newly enabled provider workspace.
+            if workspace.key == STCLOUD_STERNCOUNTY_KEY and not raw_workspace_keys:
+                continue
             if raw_workspace_keys:
                 selectors = (
                     [item.strip() for item in raw_workspace_keys.split(",") if item.strip()]
