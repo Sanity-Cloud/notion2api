@@ -2532,6 +2532,90 @@ def test_mcp_completion_job_commits_native_turn_to_sqlite(monkeypatch, tmp_path)
     ]
 
 
+def test_completed_native_stream_recovers_verified_bound_thread_without_resend(
+    monkeypatch, tmp_path
+):
+    from app.conversation import ConversationManager
+
+    path = tmp_path / "conversations.db"
+    manager = ConversationManager(db_path=str(path))
+    conversation = manager.new_conversation(
+        conversation_id="native-stream-header-missing",
+        workspace_id="test-space", user_id="test-user",
+    )
+    manager.set_conversation_thread_id(conversation, "native-bound-thread")
+    monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
+    native_calls = {"count": 0}
+
+    class FakeClient:
+        base_url = "http://127.0.0.1:8120"
+        timeout = 10
+
+        async def post_chat_stream(self, route, payload, on_progress):
+            native_calls["count"] += 1
+            # The real backend can omit remote ID in SSE before DB binding
+            # settles, but its response header retains the conversation ID.
+            return {
+                "ok": True, "status_code": 200,
+                "choices": [{"message": {"content": "native reply"}}],
+                "model_metadata": {"conversation_id": conversation},
+            }
+
+    output = asyncio.run(mcp_server._run_chat_completion_job(
+        client=FakeClient(), path="/v1/chat/completions",
+        payload={"messages": [{"role": "user", "content": "native question"}]},
+        model="terra", session_key="bound-missing-header",
+        conversation_id=conversation, session_created=True,
+        request_id="native-header-absent", wait_seconds=0, baseline_message_id=0,
+    ))
+    receipt = output["raw"]["sqlite_turn_reconciliation"]
+    assert output["status"] == "completed"
+    assert output["durable_persisted"] is True
+    assert output["local_persistence_status"] == "sqlite_committed"
+    assert receipt["verified_local_thread_binding_recovered"] is True
+    assert output["remote_chat_id"] == "native-bound-thread"
+    assert native_calls["count"] == 1
+    with manager._get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (conversation,)
+        ).fetchone()[0] == 2
+        assert conn.execute(
+            "SELECT COUNT(*) FROM mcp_chat_turn_receipts WHERE request_id=?",
+            ("native-header-absent",),
+        ).fetchone()[0] == 1
+
+
+def test_native_thread_fallback_refuses_unverified_conversation_or_account(
+    monkeypatch, tmp_path
+):
+    from app.conversation import ConversationManager
+
+    path = tmp_path / "conversations.db"
+    manager = ConversationManager(db_path=str(path))
+    conversation = manager.new_conversation(
+        conversation_id="strict-native-scoped",
+        workspace_id="test-space", user_id="test-user",
+    )
+    manager.set_conversation_thread_id(conversation, "expected-native-thread")
+    monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
+    metadata = {"conversation_id": "another-conversation"}
+    assert mcp_server._verified_remote_thread_from_local_conversation(
+        conversation, {"model_metadata": metadata}
+    ) == ""
+    assert mcp_server._verified_remote_thread_from_local_conversation(
+        conversation, {"model_metadata": {"conversation_id": conversation}}
+    ) == "expected-native-thread"
+    with manager._get_conn() as conn:
+        conn.execute(
+            "UPDATE conversations SET account_key=? WHERE id=?",
+            ("foreign:account", conversation),
+        )
+        conn.commit()
+    assert mcp_server._verified_remote_thread_from_local_conversation(
+        conversation, {"model_metadata": {"conversation_id": conversation}}
+    ) == ""
+
+
 def test_native_completion_stabilizes_thread_binding_without_second_send(monkeypatch, tmp_path):
     from app.conversation import ConversationManager
 

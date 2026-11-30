@@ -3489,6 +3489,47 @@ def _reconcile_completed_mcp_turn(
         return {"status": status, "reconciliation_required": True}
 
 
+def _verified_remote_thread_from_local_conversation(
+    conversation_id: str, response: dict[str, Any]
+) -> str:
+    """Read only a backend-bound native thread for this same scoped response.
+
+    The native stream may omit its thread ID even after the backend has
+    committed the exact conversation/thread binding. The backend-produced
+    conversation identifier and composite account key must both verify
+    before this read-only fallback can be used.
+    """
+    metadata = response.get("model_metadata")
+    if not isinstance(metadata, dict):
+        return ""
+    if str(metadata.get("conversation_id") or "").strip() != conversation_id:
+        return ""
+    if response.get("remote_chat_id") or response.get("notion_thread_id"):
+        return ""
+    db_path = _local_conversation_db_path()
+    if not db_path.is_file():
+        return ""
+    try:
+        with sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3) as conn:
+            row = conn.execute(
+                """SELECT COALESCE(thread_id, ''), COALESCE(account_key, ''),
+                          COALESCE(workspace_id, ''), COALESCE(user_id, ''),
+                          COALESCE(account_binding_status, '')
+                   FROM conversations WHERE id=?""",
+                (conversation_id,),
+            ).fetchone()
+        if not row:
+            return ""
+        remote_id, account_key, workspace_id, user_id, binding_status = row
+        if str(binding_status or "").strip() != "thread_bound":
+            return ""
+        if not account_key_matches(account_key, workspace_id=workspace_id, user_id=user_id):
+            return ""
+        return str(remote_id or "").strip()
+    except (OSError, sqlite3.Error, ValueError):
+        return ""
+
+
 async def _reconcile_completed_turn_after_native_acceptance(
     *,
     conversation_id: str,
@@ -3505,17 +3546,39 @@ async def _reconcile_completed_turn_after_native_acceptance(
         "prompt_text": prompt_text,
         "response": response,
     }
+    recovered_binding = False
+
+    async def recover_verified_binding() -> None:
+        nonlocal recovered_binding
+        if response.get("remote_chat_id") or response.get("notion_thread_id"):
+            return
+        candidate = await asyncio.to_thread(
+            _verified_remote_thread_from_local_conversation, conversation_id, response
+        )
+        if candidate:
+            response["remote_chat_id"] = candidate
+            response["notion_thread_id"] = candidate
+            recovered_binding = True
+
+    await recover_verified_binding()
     receipt = await asyncio.to_thread(_reconcile_completed_mcp_turn, **params)
     retries = 0
-    # A native thread can become canonical in SQLite shortly after its reply
-    # has completed. Only retry this recoverable local identity race.
+    # Only retry the recoverable local native-thread timing cases. A response
+    # without an authoritative backend conversation ID must remain unbound.
     for delay in (0.15, 0.45, 1.0, 1.6):
-        if receipt.get("status") != "remote_thread_conflict":
+        if receipt.get("status") not in {
+            "remote_thread_conflict", "remote_thread_unbound"
+        }:
             break
         await asyncio.sleep(delay)
         retries += 1
+        await recover_verified_binding()
         receipt = await asyncio.to_thread(_reconcile_completed_mcp_turn, **params)
-    return {**receipt, "local_reconciliation_rechecks": retries}
+    return {
+        **receipt,
+        "local_reconciliation_rechecks": retries,
+        "verified_local_thread_binding_recovered": recovered_binding,
+    }
 
 
 async def _run_chat_completion_job(
