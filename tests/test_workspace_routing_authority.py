@@ -122,3 +122,92 @@ def test_account_workspace_keys_limit_expansion(monkeypatch: pytest.MonkeyPatch)
         ("management", "sanity-management"),
         ("monkey", "sanity-monkey"),
     ]
+
+
+def _configure_sterncounty_governance(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Synthetic, test-only page IDs. Production requires adopted real destinations.
+    monkeypatch.setenv(
+        "SANITYCLOUD_STERNCOUNTY_CONTRACT_VERSION", "test-stcloud-governance"
+    )
+    monkeypatch.setenv(
+        "SANITYCLOUD_STERNCOUNTY_AUTHORITY_PAGE_ID", "test-authority-page"
+    )
+    monkeypatch.setenv(
+        "SANITYCLOUD_STERNCOUNTY_OUTPUT_PARENT_PAGE_ID", "test-output-parent"
+    )
+    monkeypatch.setenv(
+        "SANITYCLOUD_STERNCOUNTY_FEEDBACK_PARENT_PAGE_ID", "test-feedback-parent"
+    )
+
+
+def test_sterncounty_selector_fails_closed_without_adopted_roots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_workspace_env(monkeypatch)
+    for name in (
+        "SANITYCLOUD_STERNCOUNTY_CONTRACT_VERSION",
+        "SANITYCLOUD_STERNCOUNTY_AUTHORITY_PAGE_ID",
+        "SANITYCLOUD_STERNCOUNTY_OUTPUT_PARENT_PAGE_ID",
+        "SANITYCLOUD_STERNCOUNTY_FEEDBACK_PARENT_PAGE_ID",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    for selector in (
+        "sterncounty",
+        "stcloud",
+        "bfbe8db4-6926-81f1-838f-0003e37dae19",
+        "427e8db4-6926-8161-8562-0042633e6187",
+    ):
+        with pytest.raises(ValueError, match="requires explicitly approved governance"):
+            resolve_workspace_definition(selector)
+
+    assert configured_workspace_definitions() == (SANITY_MONKEY,)
+
+
+def test_sterncounty_exact_ids_and_explicit_scoped_activation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_workspace_env(monkeypatch)
+    _configure_sterncounty_governance(monkeypatch)
+    monkeypatch.setenv(
+        "SANITYCLOUD_ENABLED_WORKSPACES", "sanity-monkey,sterncounty"
+    )
+    resolved = resolve_workspace_definition("427e8db4-6926-8161-8562-0042633e6187")
+    assert resolved.key == "stcloud-sterncounty"
+    assert resolved.name == "StCloud"
+    assert resolved.teamspace_name == "SternCounty"
+    assert resolved.contract.workspace_id == "bfbe8db4-6926-81f1-838f-0003e37dae19"
+    assert resolved.contract.teamspace_id == "427e8db4-6926-8161-8562-0042633e6187"
+    assert resolved.contract.authority_page_id == "test-authority-page"
+    assert resolved.authoritative is False
+    assert [w.key for w in configured_workspace_definitions()] == [
+        "sanity-monkey",
+        "stcloud-sterncounty",
+    ]
+    assert default_workspace_definition() is SANITY_MONKEY
+
+
+def test_sterncounty_never_inherits_unscoped_existing_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_workspace_env(monkeypatch)
+    _configure_sterncounty_governance(monkeypatch)
+    monkeypatch.setenv(
+        "SANITYCLOUD_ENABLED_WORKSPACES", "sanity-monkey,stcloud-sterncounty"
+    )
+    accounts = [
+        {"profile_name": "existing", "user_id": "user-1"},
+        {
+            "profile_name": "explicit-stcloud",
+            "user_id": "user-2",
+            "workspace_keys": ["stcloud-sterncounty"],
+        },
+    ]
+    expanded = expand_accounts_for_workspaces(accounts)
+    assert [(a["profile_name"], a["workspace_key"]) for a in expanded] == [
+        ("existing", "sanity-monkey"),
+        ("explicit-stcloud", "stcloud-sterncounty"),
+    ]
+    assert expanded[1]["governance_teamspace_id"] == (
+        "427e8db4-6926-8161-8562-0042633e6187"
+    )
