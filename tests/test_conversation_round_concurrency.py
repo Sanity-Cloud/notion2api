@@ -201,6 +201,39 @@ def test_matching_request_receipt_must_still_pass_account_and_thread_gates(tmp_p
         ).fetchone()[0] == 1
 
 
+def test_replay_with_orphaned_receipt_refuses_unknown_remote_thread(tmp_path):
+    from app.conversation import ConversationManager
+
+    manager = ConversationManager(db_path=str(tmp_path / "orphan-receipt.db"))
+    cid = manager.new_conversation(
+        conversation_id="orphan-receipt", workspace_id="test-space", user_id="test-user",
+    )
+    manager.persist_round(
+        cid, "prompt", "reply", request_id="receipt-existing",
+        expected_baseline_message_id=0, expected_remote_thread_id="known-thread",
+        require_bound_scope=True,
+    )
+    with manager._get_conn() as conn:
+        conn.execute(
+            "UPDATE conversations SET thread_id='' WHERE id=?", (cid,),
+        )
+        conn.commit()
+    with pytest.raises(ValueError, match="receipt lacks native thread binding"):
+        manager.persist_round(
+            cid, "prompt", "reply", request_id="receipt-existing",
+            expected_baseline_message_id=0,
+            expected_remote_thread_id="foreign-thread",
+            require_bound_scope=True,
+        )
+    with manager._get_conn() as conn:
+        assert conn.execute(
+            "SELECT COALESCE(thread_id, '') FROM conversations WHERE id=?", (cid,),
+        ).fetchone()[0] == ""
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (cid,),
+        ).fetchone()[0] == 2
+
+
 def test_first_thread_binding_rolls_back_with_stale_checkpoint(tmp_path):
     from app.conversation import ConversationManager
 

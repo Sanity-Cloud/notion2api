@@ -22,6 +22,7 @@ from typing import Any, Annotated, Literal
 import httpx
 from pydantic import BaseModel, Field
 
+from app.account_scope import account_key_matches
 from app.attachments.normalizer import validate_chat_messages, validate_prompt_text
 from app.model_registry import get_model_route_resolution
 from app.file_discovery_routing import (
@@ -3041,7 +3042,10 @@ def _completed_turn_after_checkpoint(
             "actual_model": str(conversation[1] or "") if conversation else "",
             "account_bound": bool(
                 conversation and len(conversation) >= 5
-                and all(str(conversation[i] or '').strip() for i in (2, 3, 4))
+                and account_key_matches(
+                    conversation[2], workspace_id=conversation[3],
+                    user_id=conversation[4],
+                )
             ),
         }
     return None
@@ -3403,6 +3407,8 @@ def _reconcile_completed_mcp_turn(
             return {"status": "remote_thread_conflict", "reconciliation_required": True}
         if (str(previous.get("user_prompt") or "") == prompt_text
             and str(previous.get("response_text") or "") == reply):
+            if not prior_remote_id or not remote_id:
+                return {"status": "remote_thread_unbound", "reconciliation_required": True}
             return {"status": "already_persisted", "reconciliation_required": False}
         return {"status": "checkpoint_conflict", "reconciliation_required": True}
     path = _local_conversation_db_path()

@@ -1349,6 +1349,10 @@ class ConversationManager:
                         or existing_receipt["prompt_sha256"] != prompt_hash
                         or existing_receipt["reply_sha256"] != reply_hash):
                         raise ValueError("Chat request_id already belongs to a different turn")
+                    if require_bound_scope and not str(conv_row['thread_id'] or '').strip():
+                        # The receipt schema predates native-thread provenance.
+                        # Never guess which remote thread an orphaned receipt owns.
+                        raise ValueError('Conversation receipt lacks native thread binding')
                     return int(existing_receipt["round_index"])
             if (
                 require_bound_scope and expected_remote_thread_id is not None

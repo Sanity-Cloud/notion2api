@@ -2682,6 +2682,27 @@ def test_terminal_normalization_never_downgrades_explicit_upstream_quarantine():
     assert evidence is not None
 
 
+def test_mcp_sqlite_existing_turn_requires_known_native_thread(monkeypatch, tmp_path):
+    from app.conversation import ConversationManager
+
+    path = tmp_path / "conversations.db"
+    manager = ConversationManager(db_path=str(path))
+    cid = manager.new_conversation(
+        conversation_id="orphan-message", workspace_id="test-space", user_id="test-user",
+    )
+    manager.persist_round(cid, "prompt", "reply")
+    monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
+    result = mcp_server._reconcile_completed_mcp_turn(
+        conversation_id=cid, request_id="native-unknown",
+        baseline_message_id=0, prompt_text="prompt",
+        response={
+            "ok": True, "status": "completed", "response_text": "reply",
+            "remote_chat_id": "foreign-thread",
+        },
+    )
+    assert result == {"status": "remote_thread_unbound", "reconciliation_required": True}
+
+
 def test_mcp_sqlite_same_reply_but_different_user_turn_is_not_duplicate(monkeypatch, tmp_path):
     from app.conversation import ConversationManager
 
