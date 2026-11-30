@@ -3337,6 +3337,12 @@ def _reconcile_completed_mcp_turn(
         return {"status": "missing_turn_text", "reconciliation_required": True}
     previous = _completed_turn_after_checkpoint(conversation_id, baseline_message_id)
     if previous is not None:
+        remote_id = str(
+            response.get("remote_chat_id") or response.get("notion_thread_id") or ""
+        ).strip()
+        prior_remote_id = str(previous.get("remote_chat_id") or "").strip()
+        if remote_id and prior_remote_id and remote_id != prior_remote_id:
+            return {"status": "remote_thread_conflict", "reconciliation_required": True}
         if str(previous.get("response_text") or "") == reply:
             return {"status": "already_persisted", "reconciliation_required": False}
         return {"status": "checkpoint_conflict", "reconciliation_required": True}
@@ -3367,7 +3373,7 @@ def _reconcile_completed_mcp_turn(
         if readback is None or str(readback.get("response_text") or "") != reply:
             return {"status": "readback_mismatch", "reconciliation_required": True}
         return {"status": "sqlite_committed", "reconciliation_required": False}
-    except (OSError, sqlite3.Error, ValueError) as exc:
+    except Exception as exc:
         logger.error(
             "Local MCP conversation persistence requires reconciliation",
             extra={"request_info": {

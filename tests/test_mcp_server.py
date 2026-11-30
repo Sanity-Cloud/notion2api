@@ -2554,6 +2554,61 @@ def test_mcp_sqlite_refuses_cross_thread_receipt(monkeypatch, tmp_path):
         ).fetchone()[0] == 0
 
 
+def test_mcp_sqlite_checks_bound_thread_before_accepting_existing_turn(monkeypatch, tmp_path):
+    from app.conversation import ConversationManager
+
+    path = tmp_path / "conversations.db"
+    manager = ConversationManager(db_path=str(path))
+    conversation = manager.new_conversation(conversation_id="previously-persisted")
+    manager.persist_round(conversation, "question", "same native answer")
+    with manager._get_conn() as conn:
+        conn.execute(
+            "UPDATE conversations SET thread_id=? WHERE id=?",
+            ("real-thread", conversation),
+        )
+        conn.commit()
+    monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
+    receipt = mcp_server._reconcile_completed_mcp_turn(
+        conversation_id=conversation,
+        request_id="different-thread-id",
+        baseline_message_id=0,
+        prompt_text="question",
+        response={
+            "ok": True, "status": "completed",
+            "response_text": "same native answer",
+            "remote_chat_id": "foreign-thread",
+        },
+    )
+    assert receipt["status"] == "remote_thread_conflict"
+    assert receipt["reconciliation_required"] is True
+
+
+def test_mcp_sqlite_unexpected_local_failure_preserves_native_completion(monkeypatch, tmp_path):
+    from app.conversation import ConversationManager
+
+    path = tmp_path / "conversations.db"
+    manager = ConversationManager(db_path=str(path))
+    conversation = manager.new_conversation(conversation_id="sqlite-unexpected-failure")
+    monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
+
+    def raise_local_error(_path):
+        raise RuntimeError("synthetic, no external effect")
+
+    monkeypatch.setattr(mcp_server, "_mcp_conversation_manager", raise_local_error)
+    receipt = mcp_server._reconcile_completed_mcp_turn(
+        conversation_id=conversation,
+        request_id="inference-already-completed",
+        baseline_message_id=0,
+        prompt_text="question",
+        response={"ok": True, "status": "completed", "response_text": "native output"},
+    )
+    assert receipt == {"status": "sqlite_write_failed", "reconciliation_required": True}
+    with manager._get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (conversation,)
+        ).fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("unsafe", [
     {"ok": True, "status": "completed", "response_text": "unsafe", "quarantined": True},
     {"ok": True, "status": "completed", "response_text": "unsafe",
