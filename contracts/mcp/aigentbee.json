@@ -273,6 +273,12 @@
             "title": "Dead Loop Suspected At Cancel",
             "type": "boolean"
           },
+          "durable_persisted": {
+            "default": false,
+            "description": "True only when the completed turn is confirmed in the local conversation SQLite database.",
+            "title": "Durable Persisted",
+            "type": "boolean"
+          },
           "endpoint": {
             "default": "",
             "description": "Backend endpoint used by the job.",
@@ -323,6 +329,12 @@
             "description": "Whether a terminal local conversation checkpoint was observed after local cancellation.",
             "title": "Late Completion Detected",
             "type": "boolean"
+          },
+          "local_persistence_status": {
+            "default": "not_confirmed",
+            "description": "Separate local SQLite persistence status; native completion is not durable persistence.",
+            "title": "Local Persistence Status",
+            "type": "string"
           },
           "model": {
             "default": "",
@@ -425,7 +437,7 @@
           },
           "reconciliation_required": {
             "default": false,
-            "description": "Whether the local tracker lacks a confirmed terminal upstream outcome and must be reconciled before replacement work.",
+            "description": "Whether the upstream outcome or the local SQLite turn requires reconciliation; never resend the native request blindly.",
             "title": "Reconciliation Required",
             "type": "boolean"
           },
@@ -899,6 +911,12 @@
             "description": "Stable Notion2API conversation id used for the request.",
             "title": "Conversation Id"
           },
+          "durable_persisted": {
+            "default": false,
+            "description": "True only when the local SQLite user/assistant turn is confirmed persisted.",
+            "title": "Durable Persisted",
+            "type": "boolean"
+          },
           "error": {
             "anyOf": [
               {
@@ -941,6 +959,12 @@
             "default": "",
             "description": "Expected local Notion2API conversations DB path.",
             "title": "Local Conversations Db",
+            "type": "string"
+          },
+          "local_persistence_status": {
+            "default": "not_confirmed",
+            "description": "Independent SQLite reconciliation outcome for the native response.",
+            "title": "Local Persistence Status",
             "type": "string"
           },
           "model": {
@@ -1063,6 +1087,12 @@
             "title": "Reasoning Effort Source",
             "type": "string"
           },
+          "reconciliation_required": {
+            "default": false,
+            "description": "True when the native reply completed but its local SQLite turn requires reconciliation.",
+            "title": "Reconciliation Required",
+            "type": "boolean"
+          },
           "remote_chat_id": {
             "default": "",
             "description": "Durable remote Notion chat/thread id, when available.",
@@ -1166,7 +1196,7 @@
           },
           "status": {
             "default": "completed",
-            "description": "MCP wrapper job status: completed, indeterminate_output, pending, running, error, stale, or cancelled.",
+            "description": "Native provider job status, not a guarantee that local SQLite persistence succeeded.",
             "title": "Status",
             "type": "string"
           },
@@ -1580,6 +1610,12 @@
             "description": "Stable Notion2API conversation id used for the request.",
             "title": "Conversation Id"
           },
+          "durable_persisted": {
+            "default": false,
+            "description": "True only when the local SQLite user/assistant turn is confirmed persisted.",
+            "title": "Durable Persisted",
+            "type": "boolean"
+          },
           "error": {
             "anyOf": [
               {
@@ -1622,6 +1658,12 @@
             "default": "",
             "description": "Expected local Notion2API conversations DB path.",
             "title": "Local Conversations Db",
+            "type": "string"
+          },
+          "local_persistence_status": {
+            "default": "not_confirmed",
+            "description": "Independent SQLite reconciliation outcome for the native response.",
+            "title": "Local Persistence Status",
             "type": "string"
           },
           "model": {
@@ -1744,6 +1786,12 @@
             "title": "Reasoning Effort Source",
             "type": "string"
           },
+          "reconciliation_required": {
+            "default": false,
+            "description": "True when the native reply completed but its local SQLite turn requires reconciliation.",
+            "title": "Reconciliation Required",
+            "type": "boolean"
+          },
           "remote_chat_id": {
             "default": "",
             "description": "Durable remote Notion chat/thread id, when available.",
@@ -1847,7 +1895,7 @@
           },
           "status": {
             "default": "completed",
-            "description": "MCP wrapper job status: completed, indeterminate_output, pending, running, error, stale, or cancelled.",
+            "description": "Native provider job status, not a guarantee that local SQLite persistence succeeded.",
             "title": "Status",
             "type": "string"
           },
@@ -2407,6 +2455,12 @@
             "description": "Stable Notion2API conversation id used for the request.",
             "title": "Conversation Id"
           },
+          "durable_persisted": {
+            "default": false,
+            "description": "True only when the local SQLite user/assistant turn is confirmed persisted.",
+            "title": "Durable Persisted",
+            "type": "boolean"
+          },
           "error": {
             "anyOf": [
               {
@@ -2449,6 +2503,12 @@
             "default": "",
             "description": "Expected local Notion2API conversations DB path.",
             "title": "Local Conversations Db",
+            "type": "string"
+          },
+          "local_persistence_status": {
+            "default": "not_confirmed",
+            "description": "Independent SQLite reconciliation outcome for the native response.",
+            "title": "Local Persistence Status",
             "type": "string"
           },
           "model": {
@@ -2571,6 +2631,12 @@
             "title": "Reasoning Effort Source",
             "type": "string"
           },
+          "reconciliation_required": {
+            "default": false,
+            "description": "True when the native reply completed but its local SQLite turn requires reconciliation.",
+            "title": "Reconciliation Required",
+            "type": "boolean"
+          },
           "remote_chat_id": {
             "default": "",
             "description": "Durable remote Notion chat/thread id, when available.",
@@ -2674,7 +2740,7 @@
           },
           "status": {
             "default": "completed",
-            "description": "MCP wrapper job status: completed, indeterminate_output, pending, running, error, stale, or cancelled.",
+            "description": "Native provider job status, not a guarantee that local SQLite persistence succeeded.",
             "title": "Status",
             "type": "string"
           },
@@ -2865,6 +2931,12 @@
             "title": "Dead Loop Suspected At Cancel",
             "type": "boolean"
           },
+          "durable_persisted": {
+            "default": false,
+            "description": "True only when the completed turn is confirmed in the local conversation SQLite database.",
+            "title": "Durable Persisted",
+            "type": "boolean"
+          },
           "endpoint": {
             "default": "",
             "description": "Backend endpoint used by the job.",
@@ -2915,6 +2987,12 @@
             "description": "Whether a terminal local conversation checkpoint was observed after local cancellation.",
             "title": "Late Completion Detected",
             "type": "boolean"
+          },
+          "local_persistence_status": {
+            "default": "not_confirmed",
+            "description": "Separate local SQLite persistence status; native completion is not durable persistence.",
+            "title": "Local Persistence Status",
+            "type": "string"
           },
           "model": {
             "default": "",
@@ -3017,7 +3095,7 @@
           },
           "reconciliation_required": {
             "default": false,
-            "description": "Whether the local tracker lacks a confirmed terminal upstream outcome and must be reconciled before replacement work.",
+            "description": "Whether the upstream outcome or the local SQLite turn requires reconciliation; never resend the native request blindly.",
             "title": "Reconciliation Required",
             "type": "boolean"
           },
