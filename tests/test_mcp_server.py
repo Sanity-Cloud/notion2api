@@ -4,7 +4,8 @@ import sqlite3
 import asyncio
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 
 import httpx
@@ -13,6 +14,38 @@ import pytest
 from app import mcp_server
 from app.attachments.security import AttachmentPolicy
 from app.mcp_server import _extract_chat_content, _extract_responses_text, create_server
+
+
+def _claim_from_separate_process(path: str, request_id: str) -> str:
+    """Process-level probe of the durable admission fence (no remote send)."""
+    job = {
+        "request_id": request_id,
+        "conversation_id": "shared-mcp-conversation",
+        "session_name": "shared-mcp-session",
+        "status": "running",
+        "created_at": 1,
+        "updated_at": 1,
+    }
+    status, _record, _task, _other = mcp_server._claim_chat_job_task(
+        job, lambda: None, path=Path(path),
+    )
+    return status
+
+
+@pytest.mark.parametrize("request_ids", [("req-a", "req-b"), ("req-same", "req-same")])
+def test_mcp_interprocess_claim_admits_only_one_turn(tmp_path, request_ids):
+    path = str(tmp_path / "cross-process-jobs.json")
+    with ProcessPoolExecutor(max_workers=2, mp_context=get_context("spawn")) as workers:
+        results = list(workers.map(
+            _claim_from_separate_process, (path, path), request_ids,
+        ))
+    assert results.count("claimed") == 1
+    if request_ids[0] == request_ids[1]:
+        assert results.count("existing") == 1
+    else:
+        assert results.count("stale_conflict") + results.count("conflict") == 1
+    saved = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert len(saved.get("jobs", {})) == 1
 
 
 def test_extract_chat_content_from_openai_shape():
@@ -2421,7 +2454,7 @@ def test_mcp_completion_job_commits_native_turn_to_sqlite(monkeypatch, tmp_path)
 
     path = tmp_path / "conversations.db"
     manager = ConversationManager(db_path=str(path))
-    conversation = manager.new_conversation(conversation_id="mcp-job-integration")
+    conversation = manager.new_conversation(conversation_id="mcp-job-integration", workspace_id="test-space", user_id="test-user")
     monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
 
     class FakeClient:
@@ -2466,7 +2499,7 @@ def test_mcp_sqlite_reconciles_completed_native_turn_without_resubmission(monkey
 
     path = tmp_path / "conversations.db"
     manager = ConversationManager(db_path=str(path))
-    conversation = manager.new_conversation(conversation_id="mcp-synthetic-turn")
+    conversation = manager.new_conversation(conversation_id="mcp-synthetic-turn", workspace_id="test-space", user_id="test-user")
     monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
     completed = {
         "ok": True,
@@ -2526,7 +2559,7 @@ def test_mcp_sqlite_refuses_cross_thread_receipt(monkeypatch, tmp_path):
 
     path = tmp_path / "conversations.db"
     manager = ConversationManager(db_path=str(path))
-    conversation = manager.new_conversation(conversation_id="scope-bound")
+    conversation = manager.new_conversation(conversation_id="scope-bound", workspace_id="test-space", user_id="test-user")
     with manager._get_conn() as conn:
         conn.execute(
             "UPDATE conversations SET thread_id=? WHERE id=?",
@@ -2559,7 +2592,7 @@ def test_mcp_sqlite_checks_bound_thread_before_accepting_existing_turn(monkeypat
 
     path = tmp_path / "conversations.db"
     manager = ConversationManager(db_path=str(path))
-    conversation = manager.new_conversation(conversation_id="previously-persisted")
+    conversation = manager.new_conversation(conversation_id="previously-persisted", workspace_id="test-space", user_id="test-user")
     manager.persist_round(conversation, "question", "same native answer")
     with manager._get_conn() as conn:
         conn.execute(
@@ -2583,12 +2616,37 @@ def test_mcp_sqlite_checks_bound_thread_before_accepting_existing_turn(monkeypat
     assert receipt["reconciliation_required"] is True
 
 
+def test_mcp_sqlite_same_reply_but_different_user_turn_is_not_duplicate(monkeypatch, tmp_path):
+    from app.conversation import ConversationManager
+
+    path = tmp_path / "conversations.db"
+    manager = ConversationManager(db_path=str(path))
+    conversation = manager.new_conversation(
+        conversation_id="prompt-identity",
+        workspace_id="test-space", user_id="test-user",
+    )
+    manager.persist_round(conversation, "first prompt", "OK")
+    monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
+    receipt = mcp_server._reconcile_completed_mcp_turn(
+        conversation_id=conversation,
+        request_id="second-user-turn",
+        baseline_message_id=0,
+        prompt_text="different prompt",
+        response={"ok": True, "status": "completed", "response_text": "OK"},
+    )
+    assert receipt == {"status": "checkpoint_conflict", "reconciliation_required": True}
+    with manager._get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (conversation,)
+        ).fetchone()[0] == 2
+
+
 def test_mcp_sqlite_unexpected_local_failure_preserves_native_completion(monkeypatch, tmp_path):
     from app.conversation import ConversationManager
 
     path = tmp_path / "conversations.db"
     manager = ConversationManager(db_path=str(path))
-    conversation = manager.new_conversation(conversation_id="sqlite-unexpected-failure")
+    conversation = manager.new_conversation(conversation_id="sqlite-unexpected-failure", workspace_id="test-space", user_id="test-user")
     monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
 
     def raise_local_error(_path):
@@ -2620,7 +2678,7 @@ def test_mcp_sqlite_rejects_quarantined_or_failed_turns(monkeypatch, tmp_path, u
 
     path = tmp_path / "conversations.db"
     manager = ConversationManager(db_path=str(path))
-    conversation = manager.new_conversation(conversation_id="mcp-unsafe")
+    conversation = manager.new_conversation(conversation_id="mcp-unsafe", workspace_id="test-space", user_id="test-user")
     monkeypatch.setattr(mcp_server, "_local_conversation_db_path", lambda: path)
     receipt = mcp_server._reconcile_completed_mcp_turn(
         conversation_id=conversation,

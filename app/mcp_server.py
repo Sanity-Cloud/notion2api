@@ -5,6 +5,7 @@ import copy
 import contextlib
 import asyncio
 import hashlib
+import importlib
 import json
 import logging
 import os
@@ -2994,19 +2995,32 @@ def _completed_turn_after_checkpoint(
                 """,
                 (clean_id, max(0, int(baseline_message_id or 0))),
             ).fetchall()
-            conversation = conn.execute(
-                "SELECT COALESCE(thread_id, ''), COALESCE(thread_model, '') "
-                "FROM conversations WHERE id = ?",
-                (clean_id,),
-            ).fetchone()
+            try:
+                conversation = conn.execute(
+                    """SELECT COALESCE(thread_id, ''), COALESCE(thread_model, ''),
+                              COALESCE(account_key, ''), COALESCE(workspace_id, ''),
+                              COALESCE(user_id, '')
+                       FROM conversations WHERE id=?""",
+                    (clean_id,),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                # Legacy read-only DBs can still prove a completed turn, but
+                # cannot establish sufficient account scope for new MCP writes.
+                conversation = conn.execute(
+                    "SELECT COALESCE(thread_id, ''), COALESCE(thread_model, '') "
+                    "FROM conversations WHERE id=?",
+                    (clean_id,),
+                ).fetchone()
     except Exception:
         return None
 
     saw_user = False
+    latest_user_prompt = ""
     for row in rows:
         role = str(row["role"] or "").strip().lower()
         if role == "user":
             saw_user = True
+            latest_user_prompt = str(row["content"] or "")
             continue
         if role != "assistant" or not saw_user:
             continue
@@ -3016,11 +3030,16 @@ def _completed_turn_after_checkpoint(
             continue
         return {
             "assistant_message_id": int(row["id"]),
+            "user_prompt": latest_user_prompt,
             "response_text": content,
             "thinking": thinking,
             "created_at": int(row["created_at"] or 0),
             "remote_chat_id": str(conversation[0] or "") if conversation else "",
             "actual_model": str(conversation[1] or "") if conversation else "",
+            "account_bound": bool(
+                conversation and len(conversation) >= 5
+                and all(str(conversation[i] or '').strip() for i in (2, 3, 4))
+            ),
         }
     return None
 
@@ -3189,19 +3208,49 @@ def _active_job_for_conversation(
     return None
 
 
+@contextlib.contextmanager
+def _interprocess_chat_claim_lock(path: Path):
+    """Serialize admission across MCP processes sharing the durable job ledger."""
+    storage = _chat_job_storage_path(path)
+    lock_path = storage.with_name(storage.name + ".claim.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as handle:
+        # Windows denies reads of a byte locked by another process, so never
+        # inspect the marker before acquiring its exclusive byte lock.
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"1")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            # fcntl is Unix-only; avoid eagerly importing it on Windows.
+            fcntl = importlib.import_module("fcntl")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def _claim_chat_job_task(
     job: dict[str, Any],
     task_factory: Any,
     *,
     path: Path = DEFAULT_CHAT_JOB_STATE_PATH,
 ) -> tuple[str, dict[str, Any], Any, str]:
-    """Atomically reserve one active turn for a conversation in this MCP process.
+    """Reserve a durable turn before dispatch, including cross-process locking.
 
-    Returns ``(status, record, task, conflict_request_id)`` where status is one
-    of ``claimed``, ``existing``, ``request_id_conflict``, ``conflict``, or
-    ``stale_conflict``. A request ID remains bound to its original conversation.
-    The durable job claim is persisted before task creation, and admission
-    remains inside one process-local critical section.
+    A request ID remains bound to its original conversation. Never replay
+    an active or uncertain job, including after a process restart.
     """
 
     request_id = _normalize_request_id(str(job.get("request_id") or ""))
@@ -3209,7 +3258,11 @@ def _claim_chat_job_task(
     if not conversation_id:
         raise ValueError("conversation_id is required for chat job admission")
 
-    with _CHAT_JOB_STATE_MUTEX:
+    with _interprocess_chat_claim_lock(path), _CHAT_JOB_STATE_MUTEX:
+        # A different process can update the ledger within one filesystem
+        # timestamp tick; admission must not trust the process-local cache.
+        storage_key = str(_chat_job_storage_path(path).resolve())
+        _CHAT_JOB_STATE_CACHE.pop(storage_key, None)
         state = _load_chat_job_state(path)
         jobs = state.setdefault("jobs", {})
         existing = jobs.get(request_id)
@@ -3341,9 +3394,12 @@ def _reconcile_completed_mcp_turn(
             response.get("remote_chat_id") or response.get("notion_thread_id") or ""
         ).strip()
         prior_remote_id = str(previous.get("remote_chat_id") or "").strip()
-        if remote_id and prior_remote_id and remote_id != prior_remote_id:
+        if not previous.get("account_bound"):
+            return {"status": "account_binding_missing", "reconciliation_required": True}
+        if prior_remote_id and remote_id != prior_remote_id:
             return {"status": "remote_thread_conflict", "reconciliation_required": True}
-        if str(previous.get("response_text") or "") == reply:
+        if (str(previous.get("user_prompt") or "") == prompt_text
+            and str(previous.get("response_text") or "") == reply):
             return {"status": "already_persisted", "reconciliation_required": False}
         return {"status": "checkpoint_conflict", "reconciliation_required": True}
     path = _local_conversation_db_path()
@@ -3361,29 +3417,55 @@ def _reconcile_completed_mcp_turn(
                 "SELECT COALESCE(thread_id, '') FROM conversations WHERE id=?",
                 (conversation_id,),
             ).fetchone()
-        if bound and bound[0] and remote_id and str(bound[0]) != remote_id:
+        if bound and bound[0] and str(bound[0]) != remote_id:
             return {"status": "remote_thread_conflict", "reconciliation_required": True}
         manager.persist_round(
             conversation_id,
             prompt_text,
             reply,
             request_id=request_id,
+            expected_baseline_message_id=baseline_message_id,
+            expected_remote_thread_id=remote_id,
+            require_bound_scope=True,
         )
         readback = _completed_turn_after_checkpoint(conversation_id, baseline_message_id)
         if readback is None or str(readback.get("response_text") or "") != reply:
             return {"status": "readback_mismatch", "reconciliation_required": True}
         return {"status": "sqlite_committed", "reconciliation_required": False}
     except Exception as exc:
+        # Preserve native success separately from the local commit outcome.
+        # Do not put exception text or private message content in telemetry.
+        if isinstance(exc, ValueError):
+            error_label = str(exc).lower()
+            if "checkpoint" in error_label:
+                status = "checkpoint_conflict"
+            elif "account binding" in error_label:
+                status = "account_binding_missing"
+            elif "remote thread" in error_label:
+                status = "remote_thread_conflict"
+            elif "request_id" in error_label:
+                status = "request_receipt_conflict"
+            else:
+                status = "sqlite_validation_error"
+        elif isinstance(exc, sqlite3.OperationalError) and any(
+            term in str(exc).lower() for term in ("locked", "busy")
+        ):
+            status = "sqlite_busy"
+        elif isinstance(exc, sqlite3.IntegrityError):
+            status = "sqlite_integrity_error"
+        else:
+            status = "sqlite_write_failed"
         logger.error(
             "Local MCP conversation persistence requires reconciliation",
             extra={"request_info": {
                 "event": "mcp_sqlite_turn_persist_failed",
                 "error_class": type(exc).__name__,
+                "reconciliation_status": status,
                 "conversation_id": conversation_id,
                 "request_id": request_id,
             }},
         )
-        return {"status": "sqlite_write_failed", "reconciliation_required": True}
+        return {"status": status, "reconciliation_required": True}
 
 
 async def _run_chat_completion_job(

@@ -63,6 +63,92 @@ def test_conversation_manager_creates_message_lookup_indexes(tmp_path, monkeypat
     assert "idx_messages_conversation_role_created" in indexes
 
 
+def test_atomic_mcp_checkpoint_blocks_two_distinct_request_writes(tmp_path):
+    from app.conversation import ConversationManager
+
+    manager = ConversationManager(db_path=str(tmp_path / "checkpoint.db"))
+    conversation = manager.new_conversation(
+        conversation_id="scoped-checkpoint",
+        workspace_id="test-space",
+        user_id="test-user",
+    )
+    with manager._get_conn() as conn:
+        conn.execute(
+            "UPDATE conversations SET thread_id=? WHERE id=?",
+            ("test-native-thread", conversation),
+        )
+        conn.commit()
+
+    def write(index):
+        try:
+            round_index = manager.persist_round(
+                conversation,
+                f"question-{index}",
+                f"answer-{index}",
+                request_id=f"distinct-request-{index}",
+                expected_baseline_message_id=0,
+                expected_remote_thread_id="test-native-thread",
+                require_bound_scope=True,
+            )
+            return ("committed", round_index)
+        except ValueError as exc:
+            return ("blocked", str(exc))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(write, (0, 1)))
+
+    assert [item[0] for item in results].count("committed") == 1
+    assert [item[0] for item in results].count("blocked") == 1
+    assert "checkpoint conflict" in str(next(
+        item[1] for item in results if item[0] == "blocked"
+    ))
+
+    with manager._get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=?", (conversation,)
+        ).fetchone()[0] == 2
+        assert conn.execute(
+            "SELECT next_round_index FROM conversations WHERE id=?", (conversation,)
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM mcp_chat_turn_receipts WHERE conversation_id=?",
+            (conversation,),
+        ).fetchone()[0] == 1
+
+
+def test_atomic_mcp_checkpoint_rejects_missing_account_or_remote_scope(tmp_path):
+    from app.conversation import ConversationManager
+
+    manager = ConversationManager(db_path=str(tmp_path / "scopes.db"))
+    unbound = manager.new_conversation(conversation_id="legacy-unbound")
+    with pytest.raises(ValueError, match="account binding"):
+        manager.persist_round(
+            unbound, "prompt", "reply", request_id="scope-test",
+            expected_baseline_message_id=0, require_bound_scope=True,
+        )
+    bound = manager.new_conversation(
+        conversation_id="native-bound",
+        workspace_id="test-space", user_id="test-user",
+    )
+    with manager._get_conn() as conn:
+        conn.execute(
+            "UPDATE conversations SET thread_id=? WHERE id=?",
+            ("stored-thread", bound),
+        )
+        conn.commit()
+    with pytest.raises(ValueError, match="remote thread"):
+        manager.persist_round(
+            bound, "prompt", "reply", request_id="missing-thread",
+            expected_baseline_message_id=0,
+            expected_remote_thread_id="", require_bound_scope=True,
+        )
+    with manager._get_conn() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id IN (?, ?)",
+            (unbound, bound),
+        ).fetchone()[0] == 0
+
+
 def test_request_correlated_sqlite_turn_is_atomic_and_idempotent(tmp_path):
     from app.conversation import ConversationManager
 

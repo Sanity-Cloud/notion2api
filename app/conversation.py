@@ -285,6 +285,22 @@ class ConversationManager:
                   )
                 """
             )
+            # Additive migration; older release code safely ignores this table.
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS mcp_chat_turn_receipts (
+                    request_id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    prompt_sha256 TEXT NOT NULL,
+                    reply_sha256 TEXT NOT NULL,
+                    round_index INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                )"""
+            )
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_mcp_chat_turn_receipts_conversation
+                   ON mcp_chat_turn_receipts(conversation_id, round_index)"""
+            )
             conn.commit()
 
     def _count_messages(self, conn: sqlite3.Connection, conversation_id: str) -> int:
@@ -1272,6 +1288,9 @@ class ConversationManager:
         assistant_thinking: str = "",
         *,
         request_id: str | None = None,
+        expected_baseline_message_id: int | None = None,
+        expected_remote_thread_id: str | None = None,
+        require_bound_scope: bool = False,
     ) -> int:
         """
         Persist one complete user/assistant turn and advance round index.
@@ -1290,17 +1309,6 @@ class ConversationManager:
             prompt_hash = hashlib.sha256(user_prompt.encode("utf-8")).hexdigest()
             reply_hash = hashlib.sha256(assistant_reply.encode("utf-8")).hexdigest()
             if request_key:
-                conn.execute(
-                    """CREATE TABLE IF NOT EXISTS mcp_chat_turn_receipts (
-                        request_id TEXT PRIMARY KEY,
-                        conversation_id TEXT NOT NULL,
-                        prompt_sha256 TEXT NOT NULL,
-                        reply_sha256 TEXT NOT NULL,
-                        round_index INTEGER NOT NULL,
-                        created_at INTEGER NOT NULL,
-                        FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
-                    )"""
-                )
                 existing_receipt = conn.execute(
                     """SELECT conversation_id, prompt_sha256, reply_sha256, round_index
                     FROM mcp_chat_turn_receipts WHERE request_id=?""",
@@ -1313,11 +1321,33 @@ class ConversationManager:
                         raise ValueError("Chat request_id already belongs to a different turn")
                     return int(existing_receipt["round_index"])
             conv_row = conn.execute(
-                "SELECT id, next_round_index FROM conversations WHERE id = ?",
+                """SELECT id, next_round_index, COALESCE(thread_id, '') AS thread_id,
+                          COALESCE(account_key, '') AS account_key,
+                          COALESCE(workspace_id, '') AS workspace_id,
+                          COALESCE(user_id, '') AS user_id
+                   FROM conversations WHERE id = ?""",
                 (conversation_id,),
             ).fetchone()
             if not conv_row:
                 raise ValueError(f"Conversation ID '{conversation_id}' does not exist.")
+            if require_bound_scope and not all(
+                str(conv_row[field] or '').strip()
+                for field in ('account_key', 'workspace_id', 'user_id')
+            ):
+                raise ValueError('Conversation account binding is missing')
+            if expected_remote_thread_id is not None:
+                stored_thread = str(conv_row['thread_id'] or '').strip()
+                supplied_thread = str(expected_remote_thread_id or '').strip()
+                if stored_thread and supplied_thread != stored_thread:
+                    raise ValueError('Conversation remote thread binding mismatch')
+            if expected_baseline_message_id is not None:
+                latest = conn.execute(
+                    'SELECT COALESCE(MAX(id),0) FROM messages WHERE conversation_id=?',
+                    (conversation_id,),
+                ).fetchone()
+                latest_id = int(latest[0] or 0) if latest else 0
+                if latest_id != max(0, int(expected_baseline_message_id)):
+                    raise ValueError('Conversation message checkpoint conflict')
 
             round_index = int(conv_row["next_round_index"] or 0)
             created_at = int(datetime.datetime.now().timestamp())
