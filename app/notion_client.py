@@ -14,7 +14,7 @@ from app.logger import logger
 from app.notion_browser_headers import browser_request_headers, configured_notion_origin
 from app.attachments.notion_upload import NotionAttachmentUploader, NotionAttachmentUploadError
 from app.attachments.models import UploadedAttachment
-from app.model_registry import get_notion_model
+from app.model_registry import get_notion_model, is_auto_model_selection
 from app.model_catalog import get_model_catalog_source
 from app.notion_admission import admitted_session
 from app.notion_hosts import (
@@ -436,6 +436,16 @@ class NotionOpusAPI:
 
             notion_block = dict(block)
             notion_value = dict(value)
+            if is_auto_model_selection(value.get("model")) or (
+                "model" not in value and value.get("modelFromUser") is False
+            ):
+                # Native Auto is represented by the absence of a model property.
+                # Never send a literal 'auto' or resolve it through Terra.
+                notion_value.pop("model", None)
+                notion_value["modelFromUser"] = False
+                notion_block["value"] = notion_value
+                converted.append(notion_block)
+                continue
             if get_model_catalog_source() == "accepted_cache":
                 # A static registry fallback here silently replaced unknown
                 # accepted models with Terra. Bind the authorized route later.
@@ -465,6 +475,8 @@ class NotionOpusAPI:
         if len(configs) != 1:
             raise ValueError("Accepted-cache inference needs exactly one config block.")
         requested = str(configs[0]["value"].get("model") or "").strip()
+        if not requested and configs[0]["value"].get("modelFromUser") is False:
+            return notion_transcript
         selection = resolve_model_selection(self, requested, surface=thread_type)
         route = (selection["model_metadata"].get("routes") or {}).get(thread_type)
         final_name = str(

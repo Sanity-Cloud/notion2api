@@ -463,12 +463,19 @@ MODEL_ICONS: dict[str, str] = {
     "baseten-glm-5.2": "◆",
 }
 
-# Consumer-facing default. "terra" resolves to Notion's orchid-muffin route.
+# Legacy concrete-model fallback used by the static registry. It is not the
+# default model-selection policy for new chat requests.
 DEFAULT_MODEL = "terra"
+DEFAULT_CHAT_REQUEST_MODEL = "auto"
 
 
 def _normalize_registry_model_name(model_name: str) -> str:
     return normalize_model_lookup_key(model_name)
+
+
+def is_auto_model_selection(model_name: str | None) -> bool:
+    """Auto is a selection policy, never a concrete model registry alias."""
+    return _normalize_registry_model_name(str(model_name or "")) == "auto"
 
 
 def get_notion_model(model_name: str) -> str:
@@ -497,6 +504,8 @@ def get_thread_type(model_name: str) -> str:
     Resolve the Notion thread type for a model.
     Only vertex-prefixed models use markdown-chat; all other models use workflow.
     """
+    if is_auto_model_selection(model_name):
+        return "workflow"
     standard_name = get_standard_model(model_name)
     notion_model = get_notion_model(standard_name)
     if notion_model in MARKDOWN_CHAT_MODELS:
@@ -518,6 +527,17 @@ def get_standard_model(model_name: str) -> str:
 def get_model_route_resolution(model_name: str) -> dict[str, object]:
     """Describe logical model selection separately from the concrete Notion route."""
 
+    if is_auto_model_selection(model_name):
+        return {
+            "requested_model": "auto",
+            "canonical_model": "auto",
+            "resolved_model": "",
+            "public_model": "auto",
+            "display_name": "Auto (Notion-selected)",
+            "resolution_kind": "provider_auto",
+            "is_alias": False,
+            "wire_model_field": "omitted",
+        }
     requested = _normalize_registry_model_name(model_name) or DEFAULT_MODEL
     configured = requested in MODEL_MAP or requested in NOTION_MODEL_REVERSE_MAP
     canonical_model = get_standard_model(requested)

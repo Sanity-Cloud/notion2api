@@ -2651,10 +2651,11 @@ async def compress_round_if_needed(manager: ConversationManager, conversation_id
 
 def build_lite_transcript(user_prompt: str, model_name: str) -> list[dict[str, Any]]:
     """text Lite text transcripttext config + usertext"""
-    from app.model_registry import get_notion_model, get_thread_type
+    from app.model_registry import get_notion_model, get_thread_type, is_auto_model_selection
     import uuid
 
-    notion_model = get_notion_model(model_name)
+    auto_model = is_auto_model_selection(model_name)
+    notion_model = None if auto_model else get_notion_model(model_name)
     thread_type = get_thread_type(model_name)
 
     return [
@@ -2663,8 +2664,8 @@ def build_lite_transcript(user_prompt: str, model_name: str) -> list[dict[str, A
             "type": "config",
             "value": {
                 "type": thread_type,
-                "model": notion_model,
-                "modelFromUser": True,
+                **({} if auto_model else {"model": notion_model}),
+                "modelFromUser": not auto_model,
             }
         },
         {
@@ -2786,10 +2787,11 @@ def build_standard_transcript(
 
     textnotion-2api text
     """
-    from app.model_registry import get_notion_model, get_thread_type
+    from app.model_registry import get_notion_model, get_thread_type, is_auto_model_selection
     import uuid
     from datetime import datetime
-    notion_model = get_notion_model(model_name)
+    auto_model = is_auto_model_selection(model_name)
+    notion_model = None if auto_model else get_notion_model(model_name)
     thread_type = get_thread_type(model_name)
 
     # text transcripttextconfig + context
@@ -2816,8 +2818,8 @@ def build_standard_transcript(
             "type": "config",
             "value": {
                 "type": thread_type,
-                "model": notion_model,
-                "modelFromUser": True,
+                **({} if auto_model else {"model": notion_model}),
+                "modelFromUser": not auto_model,
                 "useWebSearch": True,
             }
         },

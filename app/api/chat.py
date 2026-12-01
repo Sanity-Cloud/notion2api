@@ -37,6 +37,7 @@ from app.model_catalog import (
 )
 from app.model_registry import (
     get_model_route_resolution,
+    is_auto_model_selection,
     resolve_model_selection,
 )
 from app.notion_client import NotionUpstreamError
@@ -540,6 +541,29 @@ def _bound_thread_history_replay_response(
     )
 
 
+def _enforce_bound_thread_auto_policy(
+    manager: Any,
+    conversation_id: str,
+    bound_thread_id: str,
+    requested_model: str,
+) -> None:
+    """Fail closed on an ambiguous Auto/concrete transition of a bound thread."""
+    if not bound_thread_id:
+        return
+    get_thread_model = getattr(manager, "get_conversation_thread_model", None)
+    stored = str(get_thread_model(conversation_id) or "").strip() if callable(get_thread_model) else ""
+    if (not stored and is_auto_model_selection(requested_model)) or (
+        stored and is_auto_model_selection(stored) != is_auto_model_selection(requested_model)
+    ):
+        openai_error(
+            "The bound Notion thread has a different or unknown model-selection policy. "
+            "Continue using its original explicit model, or start a new chat for Auto.",
+            "bound_thread_model_policy_conflict",
+            status_code=409,
+            param="model",
+        )
+
+
 def _request_workspace_selector(req_body: ChatCompletionRequest) -> str:
     metadata = req_body.metadata if isinstance(req_body.metadata, dict) else {}
     return str(
@@ -557,8 +581,10 @@ def _resolve_request_model(
 ) -> str:
     del request, workspace_selector
     normalized_model = normalize_model_id(model)
-    if not normalized_model:
-        openai_error("The 'model' field is required.", "model_required")
+    if not normalized_model or not str(normalized_model).strip():
+        openai_error("The 'model' field must be a non-empty string.", "model_invalid", param="model")
+    if is_auto_model_selection(normalized_model):
+        return "auto"
     # The live Notion picker is authoritative. Static aliases remain useful for
     # normalization, but an unknown value must reach catalog validation instead
     # of silently resolving to Terra through the legacy registry fallback.
@@ -571,6 +597,26 @@ def _validate_request_model_selection(
     *,
     surface: str = "workflow",
 ) -> dict[str, Any]:
+    if is_auto_model_selection(req_body.model):
+        if req_body.reasoning_effort is not None:
+            openai_error(
+                "reasoning_effort requires an explicitly selected model.",
+                "reasoning_effort_requires_model",
+                status_code=400,
+                param="reasoning_effort",
+            )
+        selection = {
+            "requested_model": "auto",
+            "canonical_id": "auto",
+            "selection_policy": "notion_auto",
+            "wire_model_field": "omitted",
+            "surface": surface,
+        }
+        metadata = dict(req_body.metadata or {})
+        metadata["model_selection"] = selection
+        req_body.metadata = metadata
+        req_body.model = "auto"
+        return selection
     try:
         selection = resolve_model_selection(
             client,
@@ -628,6 +674,24 @@ def _validate_final_model_surface(
     attachments: list[Any] | None,
 ) -> None:
     """Fail before any remote side effects when attachments change surface."""
+    if is_auto_model_selection(req_body.model):
+        # A model-agnostic picker does not imply Auto support on every final
+        # execution surface. Only ordinary, unattached workflow chat is a
+        # candidate; unsupported combinations must fail before remote effects.
+        if (
+            _request_computer_use_review(req_body)
+            or attachments
+            or req_body.notion_task is not None
+            or req_body.notion_mode != "default"
+        ):
+            openai_error(
+                "Notion Auto is not verified for this attachment, task, or execution surface. "
+                "Select an explicit supported model.",
+                "auto_model_surface_not_verified",
+                status_code=400,
+                param="model",
+            )
+        return
     if get_model_catalog_source() != "accepted_cache":
         return
     if _request_computer_use_review(req_body):
@@ -1423,7 +1487,14 @@ def _response_model_metadata(
     requested = normalize_model_id(requested_model) or requested_model
     notion_requested = ""
     route_resolution: dict[str, object] = {}
-    if requested:
+    if is_auto_model_selection(requested):
+        payload.pop("notion_requested_model", None)
+        payload.pop("resolved_model", None)
+        payload["requested_model"] = "auto"
+        payload["model_selection_policy"] = "notion_auto"
+        payload["wire_model_field"] = "omitted"
+        payload["model_route_disposition"] = "provider_auto"
+    if requested and not is_auto_model_selection(requested):
         payload.setdefault("requested_model", requested)
         try:
             route_resolution = get_model_route_resolution(requested)
@@ -1438,13 +1509,16 @@ def _response_model_metadata(
                 "resolved_model",
                 str(payload.get("notion_requested_model") or requested),
             )
-    resolved_route = str(
-        payload.get("resolved_model")
-        or payload.get("notion_requested_model")
-        or notion_requested
-        or requested
-        or ""
-    ).strip()
+    resolved_route = (
+        "" if is_auto_model_selection(requested)
+        else str(
+            payload.get("resolved_model")
+            or payload.get("notion_requested_model")
+            or notion_requested
+            or requested
+            or ""
+        ).strip()
+    )
     if (
         route_resolution.get("resolution_kind") == "configured_alias"
         and resolved_route == str(route_resolution.get("resolved_model") or "")
@@ -1462,7 +1536,7 @@ def _response_model_metadata(
         }
         payload.setdefault("alias_resolution", alias_resolution)
         payload.setdefault("model_route_disposition", "alias_resolution")
-    elif resolved_route:
+    elif resolved_route and not is_auto_model_selection(requested):
         payload.setdefault("model_route_disposition", "direct_route")
 
     governance = (
@@ -2756,6 +2830,7 @@ def _handle_standard_request(
         if manager and conversation_id
         else ""
     )
+    _enforce_bound_thread_auto_policy(manager, conversation_id, bound_thread_id, req_body.model)
     persist_remote_chat = bool(
         req_body.metadata.get("persist_remote_chat", True)
         if isinstance(req_body.metadata, dict)
@@ -3378,6 +3453,7 @@ async def create_chat_completion(
             conversation_id=conversation_id,
         )
     bound_thread_id = _resolve_persistent_thread_id(manager, conversation_id)
+    _enforce_bound_thread_auto_policy(manager, conversation_id, bound_thread_id, req_body.model)
 
     persist_remote_chat = bool(
         req_body.metadata.get("persist_remote_chat", True)

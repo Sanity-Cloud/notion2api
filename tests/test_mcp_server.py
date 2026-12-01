@@ -1026,7 +1026,7 @@ def test_mcp_schema_exposes_continuation_and_cancellation(monkeypatch):
     assert history_schema["max_pages"]["default"] == 5
     assert history_schema["hydrate"]["default"] is False
 
-    assert chat_schema["model"]["default"] == "terra"
+    assert chat_schema["model"]["default"] == "auto"
     assert "conversation_id" in chat_schema
     assert "continue_from_request_id" in chat_schema
     assert "cancel_chat_job" in by_name
@@ -1038,8 +1038,8 @@ def test_mcp_schema_exposes_continuation_and_cancellation(monkeypatch):
         "responses",
     ):
         model_schema = by_name[tool_name].inputSchema["properties"]["model"]
-        assert model_schema["default"] == "terra"
-        assert "Omit this argument to use Terra" in model_schema["description"]
+        assert model_schema["default"] == "auto"
+        assert "Omit for Notion Auto" in model_schema["description"]
     assert "stage_file" in by_name
     assert "chat_with_file" in by_name
     assert "upload_file_to_page" in by_name

@@ -1,6 +1,7 @@
 import time
 from typing import Annotated, Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
+from app.model_registry import DEFAULT_CHAT_REQUEST_MODEL
 
 # ================================
 # Request schemas for chat completions.
@@ -36,7 +37,10 @@ class ChatCompletionRequest(BaseModel):
       see a hybrid request before normalization, which could duplicate screenshot/file
       content across message preparation, persistence, and upstream dispatch.
     """
-    model: str = Field(default="terra", description="Requested model. Defaults to the consumer-friendly Terra alias.")
+    model: str = Field(
+        default=DEFAULT_CHAT_REQUEST_MODEL,
+        description="Notion Auto is the default for new chat requests. Select a concrete model explicitly to pin it.",
+    )
     reasoning_effort: Optional[str] = Field(
         default=None,
         description="Exact Notion reasoning effort. Omit to use the selected model default.",
