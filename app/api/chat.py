@@ -541,6 +541,29 @@ def _bound_thread_history_replay_response(
     )
 
 
+def _enforce_bound_thread_auto_policy(
+    manager: Any,
+    conversation_id: str,
+    bound_thread_id: str,
+    requested_model: str,
+) -> None:
+    """Fail closed on an ambiguous Auto/concrete transition of a bound thread."""
+    if not bound_thread_id:
+        return
+    get_thread_model = getattr(manager, "get_conversation_thread_model", None)
+    stored = str(get_thread_model(conversation_id) or "").strip() if callable(get_thread_model) else ""
+    if (not stored and is_auto_model_selection(requested_model)) or (
+        stored and is_auto_model_selection(stored) != is_auto_model_selection(requested_model)
+    ):
+        openai_error(
+            "The bound Notion thread has a different or unknown model-selection policy. "
+            "Continue using its original explicit model, or start a new chat for Auto.",
+            "bound_thread_model_policy_conflict",
+            status_code=409,
+            param="model",
+        )
+
+
 def _request_workspace_selector(req_body: ChatCompletionRequest) -> str:
     metadata = req_body.metadata if isinstance(req_body.metadata, dict) else {}
     return str(
@@ -652,7 +675,22 @@ def _validate_final_model_surface(
 ) -> None:
     """Fail before any remote side effects when attachments change surface."""
     if is_auto_model_selection(req_body.model):
-        # Auto is a policy, not an entry in the per-account concrete-model catalog.
+        # A model-agnostic picker does not imply Auto support on every final
+        # execution surface. Only ordinary, unattached workflow chat is a
+        # candidate; unsupported combinations must fail before remote effects.
+        if (
+            _request_computer_use_review(req_body)
+            or attachments
+            or req_body.notion_task is not None
+            or req_body.notion_mode != "default"
+        ):
+            openai_error(
+                "Notion Auto is not verified for this attachment, task, or execution surface. "
+                "Select an explicit supported model.",
+                "auto_model_surface_not_verified",
+                status_code=400,
+                param="model",
+            )
         return
     if get_model_catalog_source() != "accepted_cache":
         return
@@ -2792,6 +2830,7 @@ def _handle_standard_request(
         if manager and conversation_id
         else ""
     )
+    _enforce_bound_thread_auto_policy(manager, conversation_id, bound_thread_id, req_body.model)
     persist_remote_chat = bool(
         req_body.metadata.get("persist_remote_chat", True)
         if isinstance(req_body.metadata, dict)
@@ -3414,6 +3453,7 @@ async def create_chat_completion(
             conversation_id=conversation_id,
         )
     bound_thread_id = _resolve_persistent_thread_id(manager, conversation_id)
+    _enforce_bound_thread_auto_policy(manager, conversation_id, bound_thread_id, req_body.model)
 
     persist_remote_chat = bool(
         req_body.metadata.get("persist_remote_chat", True)

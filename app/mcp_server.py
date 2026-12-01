@@ -1540,7 +1540,17 @@ def _model_identity_trace(
     route_resolution = get_model_route_resolution(requested)
     if is_auto_model_selection(requested):
         observed = _extract_actual_model(data)
-        verified = bool(metadata.get("actual_model_verified") is True and observed)
+        source = str(metadata.get("actual_model_source") or "").strip()
+        authoritative_sources = {
+            "authoritative_upstream_metadata",
+            "provider_response_header",
+            "signed_provider_receipt",
+        }
+        verified = bool(
+            metadata.get("actual_model_verified") is True
+            and observed
+            and source in authoritative_sources
+        )
         return {
             "requested_model": "auto",
             "resolved_model": "",

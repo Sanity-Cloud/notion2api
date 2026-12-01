@@ -258,7 +258,7 @@ def test_auto_model_metadata_never_infers_terra_from_registry(monkeypatch):
     identity = mcp_server._model_identity_trace(
         {"model_metadata": {"requested_model": "auto",
                             "actual_model_verified": True,
-                            "actual_model_source": "synthetic-upstream"}},
+                            "actual_model_source": "authoritative_upstream_metadata"}},
         "auto",
     )
     assert identity["requested_model"] == "auto"
@@ -279,3 +279,77 @@ def test_auto_selection_does_not_depend_on_account_concrete_catalog(monkeypatch)
         )
         assert model["requested_model"] == "auto"
         assert request.model == "auto"
+
+
+@pytest.mark.parametrize("variation", [
+    "attachment", "computer_use", "image", "research",
+])
+def test_auto_rejects_unverified_final_surfaces_before_upstream(monkeypatch, variation):
+    monkeypatch.setattr(chat_api, "_request_computer_use_review",
+                        lambda request: variation == "computer_use")
+    options = {"messages": [ChatMessage(role="user", content="synthetic")]}
+    if variation == "image":
+        options["notion_task"] = "generate_image"
+    if variation == "research":
+        options["notion_mode"] = "research"
+    req = ChatCompletionRequest(**options)
+    attachments = [SimpleNamespace(name="synthetic.png")] if variation == "attachment" else None
+    with pytest.raises(Exception) as exc:
+        chat_api._validate_final_model_surface(req, SimpleNamespace(account_key="Alpha"),
+                                               attachments)
+    assert "auto_model_surface_not_verified" in str(exc.value)
+    assert req.model == "auto"
+
+
+def test_auto_accepts_only_ordinary_unattached_workflow(monkeypatch):
+    monkeypatch.setattr(chat_api, "_request_computer_use_review", lambda request: False)
+    req = ChatCompletionRequest(messages=[ChatMessage(role="user", content="synthetic")])
+    assert chat_api._validate_final_model_surface(
+        req, SimpleNamespace(account_key="Beta"), None
+    ) is None
+
+
+def test_forged_model_identity_provenance_not_verified(monkeypatch):
+    from app import mcp_server
+
+    monkeypatch.setattr(mcp_server, "_extract_actual_model",
+                        lambda data: "synthetic-observed-concrete-model")
+    trace = mcp_server._model_identity_trace(
+        {"model_metadata": {
+            "requested_model": "auto",
+            "actual_model_verified": True,
+            "actual_model_source": "caller_controlled_metadata",
+        }},
+        "auto",
+    )
+    assert trace["model_identity_verified"] is False
+    assert trace["verified_model"] == ""
+    assert trace["model_identity_confidence"] == "observed"
+    assert trace["model_substitution"] is None
+
+
+@pytest.mark.parametrize("previous,new_model,rejected", [
+    ("terra", "auto", True),
+    ("auto", "terra", True),
+    (None, "auto", True),
+    ("auto", "auto", False),
+    ("terra", "terra", False),
+    ("terra", "gpt-5.6", False),
+])
+def test_bound_thread_policy_does_not_silently_migrate(previous, new_model, rejected):
+    manager = SimpleNamespace(
+        get_conversation_thread_model=lambda conversation_id: previous
+    )
+    def perform():
+        return chat_api._enforce_bound_thread_auto_policy(
+            manager, "synthetic-conversation", "synthetic-bound-thread", new_model
+        )
+    if rejected:
+        with pytest.raises(Exception) as exc:
+            perform()
+        assert "bound_thread_model_policy_conflict" in str(exc.value)
+    else:
+        assert perform() is None
+    assert chat_api._enforce_bound_thread_auto_policy(
+        manager, "synthetic-conversation", "", new_model
+    ) is None

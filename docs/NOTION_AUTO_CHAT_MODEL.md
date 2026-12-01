@@ -14,6 +14,12 @@
   silently pinning a concrete model.
 - Model selection must not change workspace/account selection, persistent
   thread binding, transcript replay protections, approvals or retry policy.
+- A bound thread whose stored policy is concrete cannot silently transition
+  to Auto (or vice versa); an unknown legacy policy also rejects Auto with
+  HTTP 409. Resume an explicit-model thread using its original concrete model.
+- Auto on attachments, computer-use review, non-default modes, or special
+  tasks is rejected before upstream dispatch until that surface is verified.
+  Explicit concrete-model paths retain their established capabilities.
 
 ## Evidence boundaries
 
