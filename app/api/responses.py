@@ -11,6 +11,7 @@ from app.api.chat import create_chat_completion
 from app.attachments.errors import AttachmentError
 from app.core.errors import openai_error
 from app.core.models import normalize_model_id
+from app.model_registry import DEFAULT_CHAT_REQUEST_MODEL
 from app.schemas import ChatCompletionRequest, ChatMessage
 from app.attachments.normalizer import (
     PromptValidationError,
@@ -152,9 +153,15 @@ async def create_response(
     response: Response,
 ):
     """Minimal OpenAI Responses API compatibility shim backed by /v1/chat/completions."""
-    model = normalize_model_id(payload.get("model"))
-    if not model:
-        openai_error("The 'model' field is required.", "model_required")
+    if "model" not in payload:
+        model = DEFAULT_CHAT_REQUEST_MODEL
+    else:
+        supplied = payload["model"]
+        if not isinstance(supplied, str) or not supplied.strip():
+            openai_error("The 'model' field must be a non-empty string.", "model_invalid", param="model")
+        model = normalize_model_id(supplied.strip())
+        if model.lower() == "auto":
+            model = DEFAULT_CHAT_REQUEST_MODEL
     try:
         cleaned_msgs, attachments = normalize_responses_input(payload.get("input"), payload.get("attachments"))
     except (AttachmentError, PromptValidationError) as exc:

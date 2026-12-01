@@ -24,7 +24,11 @@ from pydantic import BaseModel, Field
 
 from app.account_scope import account_key_matches
 from app.attachments.normalizer import validate_chat_messages, validate_prompt_text
-from app.model_registry import get_model_route_resolution
+from app.model_registry import (
+    DEFAULT_CHAT_REQUEST_MODEL as DEFAULT_CHAT_MODEL,
+    get_model_route_resolution,
+    is_auto_model_selection,
+)
 from app.file_discovery_routing import (
     FileRoutingDecision,
     route_file_operation,
@@ -111,7 +115,7 @@ DEFAULT_MCP_HOST = "127.0.0.1"
 DEFAULT_MCP_PORT = 8130
 DEFAULT_MCP_PATH = "/mcp"
 DEFAULT_TIMEOUT_SECONDS = 900.0
-DEFAULT_MODEL = "terra"
+DEFAULT_MODEL = "terra"  # Retained for legacy concrete-only internal callers.
 NOTION_PAGE_UPLOAD_ENDPOINT = "/v1/notion/upload_file"
 LEGACY_SHARED_SESSION_NAME = "op"
 DEFAULT_SESSION_NAME = LEGACY_SHARED_SESSION_NAME
@@ -890,8 +894,8 @@ MCPModel = Annotated[
     str,
     Field(
         description=(
-            "Model id. Omit this argument to use Terra. Only pass another model when the "
-            "user explicitly requests that model."
+            "Model-selection policy. Omit for Notion Auto, or select an explicit concrete "
+            "model such as terra when requested."
         )
     ),
 ]
@@ -1534,6 +1538,22 @@ def _model_identity_trace(
     )
     requested = str(metadata.get("requested_model") or requested_model or "").strip()
     route_resolution = get_model_route_resolution(requested)
+    if is_auto_model_selection(requested):
+        observed = _extract_actual_model(data)
+        verified = bool(metadata.get("actual_model_verified") is True and observed)
+        return {
+            "requested_model": "auto",
+            "resolved_model": "",
+            "verified_model": observed if verified else "",
+            "model_identity_verified": verified,
+            "model_identity_source": str(metadata.get("actual_model_source") or
+                ("authoritative_upstream_metadata" if verified else
+                 "unverified_upstream_observation" if observed else "no_responder_identity_evidence")),
+            "model_identity_confidence": "verified" if verified else "observed" if observed else "unverified",
+            "model_substitution": None,
+            "alias_resolution": None,
+            "model_route_disposition": "provider_auto",
+        }
     resolved = str(
         metadata.get("notion_requested_model")
         or metadata.get("resolved_model")
@@ -4097,9 +4117,10 @@ async def _submit_or_resume_chat_job(
         baseline_message_id = _conversation_message_checkpoint(conversation_id)
         now = _now_ms()
         route_resolution = get_model_route_resolution(model)
-        resolved_model = str(route_resolution.get("resolved_model") or model)
+        auto_model = is_auto_model_selection(model)
+        resolved_model = "" if auto_model else str(route_resolution.get("resolved_model") or model)
         alias_resolution = None
-        route_disposition = "direct_route"
+        route_disposition = "provider_auto" if auto_model else "direct_route"
         if route_resolution.get("resolution_kind") == "configured_alias":
             alias_resolution = {
                 key: route_resolution[key]
@@ -5940,10 +5961,10 @@ def create_server(
             error=None if ok else _error_summary(data),
         )
 
-    @server.tool(name=_tool_name("notion2api_chat"), description=_tool_description("Submit a prompt to Notion2API using a durable session and return immediately with a pollable request_id. Terra is the default; omit model unless the user explicitly requests another. reasoning_effort is exact and model-specific; omit it for the live catalog default. Omit session_name to generate one. Continue by session_name, conversation_id, or continue_from_request_id."), structured_output=True)
+    @server.tool(name=_tool_name("notion2api_chat"), description=_tool_description("Submit a prompt to Notion2API using a durable session and return immediately with a pollable request_id. Notion Auto is the default; specify a concrete model only when explicitly requested. reasoning_effort is exact and model-specific; omit it for the live catalog default. Omit session_name to generate one. Continue by session_name, conversation_id, or continue_from_request_id."), structured_output=True)
     async def notion2api_chat(
         prompt: str,
-        model: MCPModel = DEFAULT_MODEL,
+        model: MCPModel = DEFAULT_CHAT_MODEL,
         reasoning_effort: MCPReasoningEffort = None,
         system_prompt: str | None = None,
         persist_remote_chat: bool = True,
@@ -6048,14 +6069,14 @@ def create_server(
         description=(
             _tool_description("Send one ChatGPT-uploaded file with a prompt to Notion2API. Use this tool for "
             "files located in ChatGPT /mnt/data; the top-level file argument triggers connector transfer. "
-            "Terra is the default; omit model unless the user explicitly requests another.")
+            "Notion Auto is the default; specify a concrete model only when explicitly requested.")
         ),
         structured_output=True,
     )
     async def notion2api_chat_with_file(
         file: TransferredFile,
         prompt: str,
-        model: MCPModel = DEFAULT_MODEL,
+        model: MCPModel = DEFAULT_CHAT_MODEL,
         reasoning_effort: MCPReasoningEffort = None,
         system_prompt: str | None = None,
         persist_remote_chat: bool = True,
@@ -6142,10 +6163,10 @@ def create_server(
             if staged_path is not None:
                 cleanup_staged_mcp_file(staged_path, was_staged)
 
-    @server.tool(name=_tool_name("notion2api_chat_completion"), description=_tool_description("Submit explicit messages to Notion2API using a durable session and return immediately with a pollable request_id. Terra is the default; omit model unless the user explicitly requests another. reasoning_effort is exact and model-specific; omit it for the live catalog default. Omit session_name to generate one. Continue by session_name, conversation_id, or continue_from_request_id."), structured_output=True)
+    @server.tool(name=_tool_name("notion2api_chat_completion"), description=_tool_description("Submit explicit messages to Notion2API using a durable session and return immediately with a pollable request_id. Notion Auto is the default; specify a concrete model only when explicitly requested. reasoning_effort is exact and model-specific; omit it for the live catalog default. Omit session_name to generate one. Continue by session_name, conversation_id, or continue_from_request_id."), structured_output=True)
     async def notion2api_chat_completion(
         messages: list[dict[str, Any]],
-        model: MCPModel = DEFAULT_MODEL,
+        model: MCPModel = DEFAULT_CHAT_MODEL,
         reasoning_effort: MCPReasoningEffort = None,
         persist_remote_chat: bool = True,
         session_name: MCPSessionName = None,
@@ -6221,10 +6242,10 @@ def create_server(
             wait_seconds=wait_seconds,
         )
 
-    @server.tool(name=_tool_name("notion2api_responses"), description=_tool_description("Call Notion2API /v1/responses and return extracted output text plus the raw response. Terra is the default; omit model unless the user explicitly requests another. reasoning_effort is exact and model-specific; omit it for the live catalog default."), structured_output=True)
+    @server.tool(name=_tool_name("notion2api_responses"), description=_tool_description("Call Notion2API /v1/responses and return extracted output text plus the raw response. Notion Auto is the default; specify a concrete model only when explicitly requested. reasoning_effort is exact and model-specific; omit it for the live catalog default."), structured_output=True)
     async def notion2api_responses(
         input_text: str,
-        model: MCPModel = DEFAULT_MODEL,
+        model: MCPModel = DEFAULT_CHAT_MODEL,
         reasoning_effort: MCPReasoningEffort = None,
         instructions: str | None = None,
         persist_remote_chat: bool = True,

@@ -37,6 +37,7 @@ from app.model_catalog import (
 )
 from app.model_registry import (
     get_model_route_resolution,
+    is_auto_model_selection,
     resolve_model_selection,
 )
 from app.notion_client import NotionUpstreamError
@@ -557,8 +558,10 @@ def _resolve_request_model(
 ) -> str:
     del request, workspace_selector
     normalized_model = normalize_model_id(model)
-    if not normalized_model:
-        openai_error("The 'model' field is required.", "model_required")
+    if not normalized_model or not str(normalized_model).strip():
+        openai_error("The 'model' field must be a non-empty string.", "model_invalid", param="model")
+    if is_auto_model_selection(normalized_model):
+        return "auto"
     # The live Notion picker is authoritative. Static aliases remain useful for
     # normalization, but an unknown value must reach catalog validation instead
     # of silently resolving to Terra through the legacy registry fallback.
@@ -571,6 +574,26 @@ def _validate_request_model_selection(
     *,
     surface: str = "workflow",
 ) -> dict[str, Any]:
+    if is_auto_model_selection(req_body.model):
+        if req_body.reasoning_effort is not None:
+            openai_error(
+                "reasoning_effort requires an explicitly selected model.",
+                "reasoning_effort_requires_model",
+                status_code=400,
+                param="reasoning_effort",
+            )
+        selection = {
+            "requested_model": "auto",
+            "canonical_id": "auto",
+            "selection_policy": "notion_auto",
+            "wire_model_field": "omitted",
+            "surface": surface,
+        }
+        metadata = dict(req_body.metadata or {})
+        metadata["model_selection"] = selection
+        req_body.metadata = metadata
+        req_body.model = "auto"
+        return selection
     try:
         selection = resolve_model_selection(
             client,
@@ -628,6 +651,9 @@ def _validate_final_model_surface(
     attachments: list[Any] | None,
 ) -> None:
     """Fail before any remote side effects when attachments change surface."""
+    if is_auto_model_selection(req_body.model):
+        # Auto is a policy, not an entry in the per-account concrete-model catalog.
+        return
     if get_model_catalog_source() != "accepted_cache":
         return
     if _request_computer_use_review(req_body):
@@ -1423,7 +1449,14 @@ def _response_model_metadata(
     requested = normalize_model_id(requested_model) or requested_model
     notion_requested = ""
     route_resolution: dict[str, object] = {}
-    if requested:
+    if is_auto_model_selection(requested):
+        payload.pop("notion_requested_model", None)
+        payload.pop("resolved_model", None)
+        payload["requested_model"] = "auto"
+        payload["model_selection_policy"] = "notion_auto"
+        payload["wire_model_field"] = "omitted"
+        payload["model_route_disposition"] = "provider_auto"
+    if requested and not is_auto_model_selection(requested):
         payload.setdefault("requested_model", requested)
         try:
             route_resolution = get_model_route_resolution(requested)
@@ -1438,13 +1471,16 @@ def _response_model_metadata(
                 "resolved_model",
                 str(payload.get("notion_requested_model") or requested),
             )
-    resolved_route = str(
-        payload.get("resolved_model")
-        or payload.get("notion_requested_model")
-        or notion_requested
-        or requested
-        or ""
-    ).strip()
+    resolved_route = (
+        "" if is_auto_model_selection(requested)
+        else str(
+            payload.get("resolved_model")
+            or payload.get("notion_requested_model")
+            or notion_requested
+            or requested
+            or ""
+        ).strip()
+    )
     if (
         route_resolution.get("resolution_kind") == "configured_alias"
         and resolved_route == str(route_resolution.get("resolved_model") or "")
@@ -1462,7 +1498,7 @@ def _response_model_metadata(
         }
         payload.setdefault("alias_resolution", alias_resolution)
         payload.setdefault("model_route_disposition", "alias_resolution")
-    elif resolved_route:
+    elif resolved_route and not is_auto_model_selection(requested):
         payload.setdefault("model_route_disposition", "direct_route")
 
     governance = (
