@@ -381,8 +381,11 @@ def test_shared_weight_bucket_uses_exact_fixed_point_boundaries(
 
     # This assertion targets fixed-point consumption, not elapsed-time refill.
     # Freeze the shared store's wall clock so a loaded test host cannot add one
-    # or more refill units while the eight acquisitions are running.
+    # or more refill units while the eight acquisitions are running. Use a
+    # realistic shared-store wait budget: SQLite setup/transactions on Windows
+    # can exceed the deliberately tiny 50ms local-bucket timeout above.
     monkeypatch.setattr("app.notion_admission_store.time.time", lambda: 1_900_000_000.0)
+    monkeypatch.setenv("NOTION_ADMISSION_QUEUE_TIMEOUT_SECONDS", "1.0")
     database = tmp_path / "fixed-point.sqlite3"
     controller = NotionAdmissionController(
         shared_store=SharedAdmissionStore(database)

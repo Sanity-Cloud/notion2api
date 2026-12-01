@@ -1,39 +1,91 @@
-# StCloud / SternCounty workspace registration
+# StCloud / SternCounty Workspace-First Registration
 
-Status: **source recognition tested, not enabled or deployed** (2026-11-29).
+**Status:** Owner-approved candidate implementation. Production remains unchanged and deployment is held pending the remaining account-membership and release gates.
 
-## Exact, independently corroborated destination
+## Canonical identity
 
-- Workspace selector: `stcloud-sterncounty` (also `sterncounty`, `stcloud`)
+- Canonical workspace key: `stcloud`
+- Workspace name: StCloud
 - Workspace ID: `bfbe8db4-6926-81f1-838f-0003e37dae19`
+- Default teamspace key: `sterncounty`
+- Teamspace name: SternCounty
 - Teamspace ID: `427e8db4-6926-8161-8562-0042633e6187`
-- Teamspace landing page (not an adopted governance root): `934e8db4-6926-82e5-b457-8137c5f1e992`
+- Legacy workspace selector: `stcloud-sterncounty` (accepted as a migration alias; never emitted for new bindings)
+- Teamspace-only selectors are not accepted as workspace selectors.
+- Candidate default: `stcloud`; default teamspace: `sterncounty`.
+- Candidate enabled workspaces: `sanity-monkey,stcloud`, preserving the existing authorized Sanity Monkey override.
 
-Evidence: Owner-uploaded `notion.har` had a first-party `recordMap.team` membership record and matching workspace ID. The `NotionCloud Stern` official API credential independently returned the same workspace ID and could read the exact teamspace landing page. In a separate read-only preflight, each of three existing browser-session profiles in the current local Notion2API account source returned the workspace under its own account context through Notion's `getSpaces` endpoint. All three user IDs were listed in the captured SternCounty teamspace membership. Session contents, cookies and token values were not added to this branch.
+## Canonical governance destinations
 
-## Fail-closed activation requirements
+- Authority: `429e8db4-6926-81a1-8d29-e0248a2244cd`
+- Documented outputs: `429e8db4-6926-814f-80d0-f0525ed621dd`
+- Procedural feedback: `429e8db4-6926-8146-8242-c9959bc49ae6`
+- Contract version: `stcloud-sterncounty-workspace-first-v1-20261201`
 
-The code recognizes the new workspace ID and teamspace ID only when explicitly configured. The following environment values are **mandatory and must come from adopted Notion decisions**, not from the landing page by assumption:
+## Provider-record verification
 
-- `SANITYCLOUD_STERNCOUNTY_CONTRACT_VERSION`
-- `SANITYCLOUD_STERNCOUNTY_AUTHORITY_PAGE_ID`
-- `SANITYCLOUD_STERNCOUNTY_OUTPUT_PARENT_PAGE_ID`
-- `SANITYCLOUD_STERNCOUNTY_FEEDBACK_PARENT_PAGE_ID`
+A direct read-only Notion `loadPageChunk` inspection established for all three governance pages:
 
-Once these are adopted and verified in the target workspace, a reviewed service-specific deployment can set `SANITYCLOUD_ENABLED_WORKSPACES=sanity-monkey,stcloud-sterncounty`. Preserve `SANITYCLOUD_DEFAULT_WORKSPACE=sanity-monkey` until explicit primary-destination cutover acceptance.
+- Actual page `space_id` is the StCloud workspace ID above.
+- Actual page `parent_id` is the SternCounty teamspace ID above.
+- Actual `parent_table` is `team`.
+- The returned SternCounty team record names the teamspace and reports `is_default=true`.
 
-**Do not copy or re-import HAR session cookies.** Reuse an existing locally managed Notion2API browser profile only after verifying its still-current provider-native account identity, workspace and teamspace membership. Scope that exact account by setting `workspace_keys` explicitly to its approved destinations. Unscoped existing accounts will not be projected into SternCounty by this patch. Do not move unrelated provider profiles or Notion credentials across account identities.
+This is stronger than the old check, which returned the configured account workspace ID rather than the actual page workspace ID.
 
-Acceptance after controlled activation: one correctly bound SternCounty account in `list_accounts`, provider-native harmless account-scoped read, a fresh `mode=ask` email prompt with immutable request ID and matching account/workspace receipt, no loss of any Sanity Monkey accounts and rollback-tested service release. An HTTP 200 alone or a selected workspace name is not native response acceptance.
+## Account membership and eligibility
 
-This document describes a **staged feature**, not an enabled runtime route. The source branch must be reconciled with other in-flight Notion2API work before merge or deployment.
+Four configured Notion account profiles were checked against all three governance pages. All four could read all three pages. The teamspace membership record, however, showed only three of the four account user IDs as SternCounty members.
 
-## Bounded read-only recovery (owner-authorized 2026-11-29)
+- Eligible StCloud profiles: `sanity-management-account-3`, `sanity-management-math`, `sanity-management-account-4`.
+- `sanity-management-personaltouch`: can read the three governance pages but is not present in the SternCounty teamspace membership list.
+- The Personal Touch profile is excluded from the candidate StCloud rotation until it becomes an actual SternCounty member. Direct page access is not treated as teamspace membership.
+- Candidate account configuration is a separate file in the local Notion2API secrets directory. It preserves each profile's own credential, grants StCloud routing only to the three verified members, and retains Sanity Monkey as an explicit alternate for Math and Account 4.
+- Candidate file ACL is protected and contains only SYSTEM and the current Windows user with FullControl. The original production accounts file remains untouched.
 
-The first source release registered the exact StCloud/SternCounty IDs and ran successfully with the four original Sanity Monkey accounts plus two explicitly scoped StCloud accounts. A native workspace switch then returned HTTP 409: the integration-created authority page is not accessible through either Notion2API browser profile, although public Notion API readback succeeds. Both scoped browser profiles can access the original teamspace home `934e8db4-6926-82e5-b457-8137c5f1e992`. The original teamspace home rejected public API page creation with a provider 400 teamspace-sync error. A separate native child-page creation attempt returned an upstream error without a page ID; do not repeat that unknown-outcome request.
+## Candidate implementation
 
-Per the owner's bounded deployment directive and the existing Notion task receipt `N2API-STERNCOUNTY-READONLY-RECOVERY-013`, the original teamspace home may serve **only as an explicitly adopted temporary read-only chat authority**. It is not an adopted durable output or feedback root. The distinct integration-created output/feedback pages remain recorded but are not independently accepted for browser-based writes.
+- Canonicalized the workspace key to `stcloud`; retained `stcloud-sterncounty` as a legacy alias.
+- Added separate `teamspace_key=sterncounty` fields to workspace/account descriptors and governance receipts.
+- Added teamspace resolution scoped to an already selected workspace. Teamspace names and IDs cannot select an authentication workspace.
+- Set the candidate global default to StCloud and default destination to SternCounty; explicit authorized workspace overrides remain available.
+- Removed the obsolete blanket `sterncounty_read_only` chat guard that returned HTTP 403 for default/research modes and tasks. This does not bypass Notion permissions or the application `MutationPolicy`.
+- `NotionOpusAPI.check_page_access` now returns the actual page workspace, parent/teamspace, and authenticated user's teamspace-membership status from Notion's recordMap.
+- Workspace/account switching verifies all three governance roots against actual workspace and teamspace IDs and requires actual membership.
+- Page create, append, upload, and delete-child targets are checked against the selected workspace.
+- Direct API mutations remain subject to the separate application `MutationPolicy`; delete-child and personalization capabilities are not granted by the chat-guard change.
 
-The SternCounty branch enforces an HTTP 403 rejection for any chat request whose actual bound client is `stcloud-sterncounty` unless `notion_mode=ask` and `notion_task` is absent. This is enforced at transcript preparation, not merely in an advisory prompt. Normal Sanity Monkey modes are unaffected. Other direct Notion mutation interfaces are not included in this read-only chat acceptance and must not be used for SternCounty until independently tested. Any future write enablement requires a separately reviewed source release, authenticated destination permissions and a new acceptance receipt.
+## Acceptance evidence
 
-**Acceptance:** preserve all four Sanity Monkey profiles, verify the exact two StCloud profiles, switch to SternCounty, confirm at least one provider-native read-only Ask completion with matching request/response/account/workspace, reject an unsafe mode, and restore Sanity Monkey selection. Never equate public API integration visibility with browser-session page visibility.
+- Candidate backend was tested on loopback port 8121.
+- Candidate MCP server was tested on loopback port 8131, pointed at 8121. Both candidate processes were stopped after acceptance testing; production listeners were not affected.
+- MCP initialization negotiated protocol `2025-03-26`.
+- MCP `tools/list` returned 58 tools.
+- MCP `tools/call` for `health` returned HTTP 200 and the candidate StCloud/SternCounty routing summary.
+- MCP `tools/call` for `chat_completion` completed a read-only paternity research job; `get_chat_job` returned `completed`.
+- The final MCP research response returned the canonical paternity dashboard and October 27, 2026 custody ORDER (ROA #34) with exact Notion URLs. No Notion pages were modified.
+- Candidate account-switch checks passed for all three eligible StCloud profiles; the non-member Personal Touch profile was correctly excluded. Account selection was restored to automatic mode.
+- The initial post-scope full suite exposed one stale mock in `test_switch_route_pin_auto_and_rollback`. The mock was updated to return actual workspace/teamspace/membership fields; focused account-switch and scope tests passed 12/12.
+- Final full regression suite: **945 passed in 151.32 seconds** using the isolated test environment. `git diff --cached --check` also passed.
+
+## Production state
+
+- Production backend: port 8120, health previously returned HTTP 200.
+- Production MCP listener: port 8130, still points to production backend 8120.
+- Production release: `20261130-5da5595`.
+- Production environment currently uses legacy alias `stcloud-sterncounty` as the default and enables only that workspace.
+- Production runner, release directory, environment, account file, and services have not been modified or restarted.
+- Candidate environment is `.env.stcloud-candidate`; candidate account file and databases are separate from production.
+- The older `X:\\Code\\notion2api` checkout remains untouched because it is 57 commits behind and has pre-existing uncommitted changes.
+
+## Remaining gates
+
+1. Complete the full regression suite after the latest scope/membership changes.
+2. Resolve Personal Touch's missing SternCounty teamspace membership through an authorized Notion teamspace invitation or self-join, then re-run its actual membership check. The available Notion connector does not expose a teamspace-invite action.
+3. Review the final staged diff and commit the candidate; the ignored scope tests have been force-added to version control.
+4. Build a new immutable production release.
+5. Prepare and verify rollback before updating production environment/account configuration.
+6. Deploy by restarting only the Notion2API backend, preserving the MCP listener where possible.
+7. Verify production Gemini web app discovery and actual tool invocation through port 8130. Candidate MCP protocol success does not itself prove Google's web client completed its own test.
+
+All legal case artifacts and filing HOLD controls remain unchanged.

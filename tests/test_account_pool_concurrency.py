@@ -208,7 +208,11 @@ def test_switch_route_pin_auto_and_rollback(monkeypatch: pytest.MonkeyPatch) -> 
             "page_id": page_id,
             "accessible": True,
             "status_code": 200,
-            "space_id": self.space_id,
+            "space_id": self.governance_workspace_id,
+            "parent_id": self.governance_teamspace_id,
+            "parent_table": "team",
+            "teamspace_id": self.governance_teamspace_id,
+            "teamspace_member": True,
             "error": "",
         },
     )

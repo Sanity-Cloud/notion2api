@@ -9,6 +9,7 @@ from app.workspace_routing import (
     configured_workspace_definitions,
     default_workspace_definition,
     expand_accounts_for_workspaces,
+    resolve_teamspace_selector,
     resolve_workspace_definition,
     workspace_descriptors,
 )
@@ -153,12 +154,15 @@ def test_sterncounty_selector_fails_closed_without_adopted_roots(
         monkeypatch.delenv(name, raising=False)
 
     for selector in (
-        "sterncounty",
         "stcloud",
+        "stcloud-sterncounty",
         "bfbe8db4-6926-81f1-838f-0003e37dae19",
-        "427e8db4-6926-8161-8562-0042633e6187",
     ):
         with pytest.raises(ValueError, match="requires explicitly approved governance"):
+            resolve_workspace_definition(selector)
+
+    for selector in ("sterncounty", "427e8db4-6926-8161-8562-0042633e6187"):
+        with pytest.raises(ValueError, match="Unknown Notion workspace selector"):
             resolve_workspace_definition(selector)
 
     assert configured_workspace_definitions() == (SANITY_MONKEY,)
@@ -170,21 +174,41 @@ def test_sterncounty_exact_ids_and_explicit_scoped_activation(
     _clear_workspace_env(monkeypatch)
     _configure_sterncounty_governance(monkeypatch)
     monkeypatch.setenv(
-        "SANITYCLOUD_ENABLED_WORKSPACES", "sanity-monkey,sterncounty"
+        "SANITYCLOUD_ENABLED_WORKSPACES", "sanity-monkey,stcloud"
     )
-    resolved = resolve_workspace_definition("427e8db4-6926-8161-8562-0042633e6187")
-    assert resolved.key == "stcloud-sterncounty"
+    resolved = resolve_workspace_definition("bfbe8db4-6926-81f1-838f-0003e37dae19")
+    assert resolved.key == "stcloud"
     assert resolved.name == "StCloud"
+    assert resolved.teamspace_key == "sterncounty"
     assert resolved.teamspace_name == "SternCounty"
     assert resolved.contract.workspace_id == "bfbe8db4-6926-81f1-838f-0003e37dae19"
     assert resolved.contract.teamspace_id == "427e8db4-6926-8161-8562-0042633e6187"
     assert resolved.contract.authority_page_id == "test-authority-page"
-    assert resolved.authoritative is False
+    assert resolved.authoritative is True
+    assert resolve_workspace_definition("stcloud-sterncounty") == resolved
+    assert resolve_teamspace_selector("stcloud", "sterncounty") == "sterncounty"
+    assert resolve_teamspace_selector("stcloud", resolved.contract.teamspace_id) == "sterncounty"
+    with pytest.raises(ValueError, match="Unknown Notion workspace selector"):
+        resolve_workspace_definition("sterncounty")
     assert [w.key for w in configured_workspace_definitions()] == [
         "sanity-monkey",
-        "stcloud-sterncounty",
+        "stcloud",
     ]
     assert default_workspace_definition() is SANITY_MONKEY
+
+
+def test_stcloud_is_primary_by_workspace_key_not_teamspace_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_workspace_env(monkeypatch)
+    _configure_sterncounty_governance(monkeypatch)
+    monkeypatch.setenv("SANITYCLOUD_ENABLED_WORKSPACES", "stcloud")
+    monkeypatch.setenv("SANITYCLOUD_DEFAULT_WORKSPACE", "stcloud")
+
+    selected = default_workspace_definition()
+
+    assert selected.key == "stcloud"
+    assert selected.teamspace_key == "sterncounty"
 
 
 def test_sterncounty_never_inherits_unscoped_existing_credentials(
@@ -193,7 +217,7 @@ def test_sterncounty_never_inherits_unscoped_existing_credentials(
     _clear_workspace_env(monkeypatch)
     _configure_sterncounty_governance(monkeypatch)
     monkeypatch.setenv(
-        "SANITYCLOUD_ENABLED_WORKSPACES", "sanity-monkey,stcloud-sterncounty"
+        "SANITYCLOUD_ENABLED_WORKSPACES", "sanity-monkey,stcloud"
     )
     accounts = [
         {"profile_name": "existing", "user_id": "user-1"},
@@ -206,8 +230,10 @@ def test_sterncounty_never_inherits_unscoped_existing_credentials(
     expanded = expand_accounts_for_workspaces(accounts)
     assert [(a["profile_name"], a["workspace_key"]) for a in expanded] == [
         ("existing", "sanity-monkey"),
-        ("explicit-stcloud", "stcloud-sterncounty"),
+        ("explicit-stcloud", "stcloud"),
     ]
+    assert expanded[1]["teamspace_key"] == "sterncounty"
+    assert expanded[1]["routing_profile_name"] == "stcloud:explicit-stcloud"
     assert expanded[1]["governance_teamspace_id"] == (
         "427e8db4-6926-8161-8562-0042633e6187"
     )

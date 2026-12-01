@@ -59,6 +59,11 @@ class CheckPageAccessResponse(BaseModel):
     accessible: bool
     status_code: int
     space_id: str
+    parent_id: str = ""
+    parent_table: str = ""
+    teamspace_id: str = ""
+    teamspace_name: str = ""
+    teamspace_member: bool = False
     error: str
 
 
@@ -160,6 +165,7 @@ class AccountSummaryResponse(BaseModel):
     account_alias: str = ""
     workspace_key: str = ""
     workspace_name: str = ""
+    teamspace_key: str = ""
     teamspace_name: str = ""
     user_name: str
     user_email: str
@@ -182,6 +188,7 @@ class WorkspaceSummaryResponse(BaseModel):
     workspace_key: str
     workspace_name: str
     workspace_id: str
+    teamspace_key: str
     teamspace_name: str
     teamspace_id: str
     selected: bool
@@ -195,6 +202,7 @@ class AccountSelectionResponse(BaseModel):
     workspace_key: str = ""
     workspace_name: str = ""
     workspace_id: str = ""
+    teamspace_key: str = ""
     teamspace_name: str = ""
     teamspace_id: str = ""
     selection_policy: str = "health_aware"
@@ -258,6 +266,96 @@ def _error_detail(
     if detail:
         payload["detail"] = detail
     return {"error": payload}
+
+
+def _normalized_scope_id(value: Any) -> str:
+    return str(value or "").strip().replace("-", "").casefold()
+
+
+async def _verify_governance_destinations(
+    client: Any,
+    governance: dict[str, Any],
+) -> None:
+    """Verify every configured governance root is readable in the bound workspace."""
+    expected_workspace = _normalized_scope_id(governance.get("workspace_id"))
+    expected_teamspace = _normalized_scope_id(governance.get("teamspace_id"))
+    if not expected_workspace:
+        raise RuntimeError("Selected workspace governance has no canonical workspace ID.")
+    if not expected_teamspace:
+        raise RuntimeError("Selected workspace governance has no canonical teamspace ID.")
+    destinations = (
+        ("authority", governance.get("authority_page_id")),
+        ("documented-output", governance.get("documented_output_parent_page_id")),
+        ("procedural-feedback", governance.get("procedural_feedback_parent_page_id")),
+    )
+    for role, raw_page_id in destinations:
+        page_id = str(raw_page_id or "").strip()
+        if not page_id:
+            raise RuntimeError(f"Selected workspace {role} destination is not configured.")
+        access = await run_in_threadpool(client.check_page_access, page_id)
+        if not access.get("accessible"):
+            raise RuntimeError(
+                f"Selected account cannot access the canonical {role} destination."
+            )
+        actual_workspace = _normalized_scope_id(access.get("space_id"))
+        if actual_workspace != expected_workspace:
+            raise RuntimeError(
+                f"Canonical {role} destination does not belong to the selected workspace."
+            )
+        actual_teamspace = _normalized_scope_id(
+            access.get("teamspace_id") or access.get("parent_id")
+        )
+        if (
+            str(access.get("parent_table") or "") != "team"
+            or actual_teamspace != expected_teamspace
+        ):
+            raise RuntimeError(
+                f"Canonical {role} destination is not inside the selected teamspace."
+            )
+        if access.get("teamspace_member") is not True:
+            raise RuntimeError(
+                f"Selected account is not a member of the canonical teamspace for {role} access."
+            )
+
+
+async def _verify_page_in_workspace(client: Any, page_id: str) -> None:
+    """Require an explicit target page to be readable in the selected workspace."""
+    normalized_page_id = str(page_id or "").strip()
+    if not normalized_page_id:
+        raise HTTPException(
+            status_code=400,
+            detail=_error_detail(
+                message="A target Notion page ID is required.",
+                code="notion_page_id_required",
+                error_type="invalid_request_error",
+                param="page_id",
+            ),
+        )
+    access = await run_in_threadpool(client.check_page_access, normalized_page_id)
+    if not access.get("accessible"):
+        raise HTTPException(
+            status_code=403,
+            detail=_error_detail(
+                message="The selected Notion account cannot access the target page.",
+                code="notion_page_access_denied",
+                error_type="permission_error",
+                param="page_id",
+            ),
+        )
+    expected_workspace = _normalized_scope_id(
+        getattr(client, "governance_workspace_id", "") or getattr(client, "space_id", "")
+    )
+    actual_workspace = _normalized_scope_id(access.get("space_id"))
+    if expected_workspace and actual_workspace != expected_workspace:
+        raise HTTPException(
+            status_code=409,
+            detail=_error_detail(
+                message="The target page belongs to a different workspace than the selected account.",
+                code="notion_page_workspace_mismatch",
+                error_type="conflict_error",
+                param="page_id",
+            ),
+        )
 
 
 _REPO_AI_PUBLICATION_AUTHORIZATION_BASIS = (
@@ -474,6 +572,7 @@ async def upload_page_file(
             body.workspace,
             body.idempotency_key,
         )
+        await _verify_page_in_workspace(client, body.page_id)
         await _require_notion_mutation(request, client, "page.upload")
         result = await run_in_threadpool(
             client.upload_file_to_page,
@@ -571,6 +670,7 @@ def _account_selection_response(pool: Any) -> AccountSelectionResponse:
         workspace_key=str(summary.get("workspace_key") or ""),
         workspace_name=str(summary.get("workspace_name") or ""),
         workspace_id=str(summary.get("workspace_id") or ""),
+        teamspace_key=str(summary.get("teamspace_key") or ""),
         teamspace_name=str(summary.get("teamspace_name") or ""),
         teamspace_id=str(summary.get("teamspace_id") or ""),
         selected_account_number=summary.get("selected_account_number"),
@@ -617,15 +717,7 @@ async def switch_workspace(
             raise RuntimeError(
                 "Selected workspace is not aligned with its governance contract"
             )
-        authority_page_id = str(governance.get("authority_page_id") or "").strip()
-        if authority_page_id:
-            access = await run_in_threadpool(
-                candidate.check_page_access, authority_page_id
-            )
-            if not access.get("accessible"):
-                raise RuntimeError(
-                    "Selected workspace authority page is not accessible"
-                )
+        await _verify_governance_destinations(candidate, governance)
         return _account_selection_response(pool)
     except (ValueError, RuntimeError) as exc:
         if switched:
@@ -666,20 +758,17 @@ async def switch_account(
                         error_type="conflict_error",
                     ),
                 )
-            authority_page_id = str(governance.get("authority_page_id") or "").strip()
-            if authority_page_id:
-                access = await run_in_threadpool(
-                    candidate.check_page_access, authority_page_id
-                )
-                if not access.get("accessible"):
-                    raise HTTPException(
-                        status_code=409,
-                        detail=_error_detail(
-                            message="Selected account cannot access the canonical governance authority page.",
-                            code="notion_account_authority_unavailable",
-                            error_type="conflict_error",
-                        ),
-                    )
+            try:
+                await _verify_governance_destinations(candidate, governance)
+            except RuntimeError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail=_error_detail(
+                        message=str(exc),
+                        code="notion_account_governance_destinations_unavailable",
+                        error_type="conflict_error",
+                    ),
+                ) from exc
         pool.switch_account(mode=body.mode, selector=body.selector)
         return _account_selection_response(pool)
     except HTTPException:
@@ -893,26 +982,24 @@ async def create_page(request: Request, body: CreatePageRequest) -> CreatePageRe
             body.workspace,
             body.idempotency_key,
         )
-        await _require_notion_mutation(request, client, "page.create")
         requested_parent = str(body.parent_page_id or "").strip()
         if requested_parent:
             parent_page_id = client._normalize_notion_id(
                 requested_parent,
                 field_name="parent_page_id",
             )
-            access = await run_in_threadpool(client.check_page_access, parent_page_id)
-            if not access.get("accessible"):
-                raise ValueError(
-                    "Parent page is not readable by the configured Notion account. "
-                    f"({access.get('error') or 'no access'})"
-                )
         else:
-            parent_page_id = client.resolve_repo_ai_parent_page_id()
+            parent_page_id = str(
+                getattr(client, "documented_output_parent_page_id", "")
+                or client.resolve_repo_ai_parent_page_id()
+                or ""
+            ).strip()
             if not parent_page_id:
                 raise ValueError(
-                    "No accessible Repo AI parent page is configured. Set repo_ai_parent_page_id "
-                    "in accounts.json or REPO_AI_NOTION_PARENT_PAGE_ID to a page in this workspace."
+                    "No canonical documented-output parent page is configured for this workspace."
                 )
+        await _verify_page_in_workspace(client, parent_page_id)
+        await _require_notion_mutation(request, client, "page.create")
         result = await run_in_threadpool(
             client.create_child_page,
             parent_page_id=parent_page_id,
@@ -954,6 +1041,7 @@ async def delete_block_children(
             body.workspace,
             body.idempotency_key,
         )
+        await _verify_page_in_workspace(client, body.page_id)
         await _require_notion_mutation(request, client, "page.delete_children")
         deleted_count = await run_in_threadpool(
             client.delete_block_children,
@@ -998,6 +1086,7 @@ async def append_blocks(
             body.workspace,
             body.idempotency_key,
         )
+        await _verify_page_in_workspace(client, body.page_id)
         await _require_notion_mutation(request, client, "page.append")
         appended_count = await run_in_threadpool(
             client.append_integration_blocks,

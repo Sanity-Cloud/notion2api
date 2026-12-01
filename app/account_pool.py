@@ -275,6 +275,7 @@ class AccountPool:
             "workspace_key": self._workspace_key,
             "workspace_name": str(account.get("workspace_name") or "").strip(),
             "workspace_id": str(account.get("space_id") or "").strip(),
+            "teamspace_key": str(account.get("teamspace_key") or "").strip(),
             "teamspace_name": str(account.get("teamspace_name") or "").strip(),
             "teamspace_id": str(account.get("governance_teamspace_id") or "").strip(),
         }
@@ -601,6 +602,7 @@ class AccountPool:
             "account_alias": capacity_alias(role),
             "workspace_key": workspace_key,
             "workspace_name": str(account.get("workspace_name") or "").strip(),
+            "teamspace_key": str(account.get("teamspace_key") or "").strip(),
             "teamspace_name": str(account.get("teamspace_name") or "").strip(),
             "user_name": str(account.get("user_name") or "").strip(),
             "user_email": str(account.get("user_email") or "").strip(),

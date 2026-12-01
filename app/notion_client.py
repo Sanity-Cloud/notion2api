@@ -289,6 +289,7 @@ class NotionOpusAPI:
         ).strip()
         self.workspace_key = str(account_config.get("workspace_key") or "").strip()
         self.workspace_name = str(account_config.get("workspace_name") or "").strip()
+        self.teamspace_key = str(account_config.get("teamspace_key") or "").strip()
         self.teamspace_name = str(account_config.get("teamspace_name") or "").strip()
         self.chat_scope_key = str(account_config.get("chat_scope_key") or "").strip()
         self.page_scope_key = str(account_config.get("page_scope_key") or "").strip()
@@ -3137,16 +3138,73 @@ class NotionOpusAPI:
             body = {}
         record_map = body.get("recordMap") if isinstance(body, dict) else None
         block_map = record_map.get("block", {}) if isinstance(record_map, dict) else {}
-        candidate_ids = {
-            normalized_page_id,
-            normalized_page_id.replace("-", ""),
-        }
-        available_ids = {
-            str(block_id).replace("-", "")
-            for block_id in block_map.keys()
-        } if isinstance(block_map, dict) else set()
-        accessible = response.status_code == 200 and bool(
-            {candidate.replace("-", "") for candidate in candidate_ids} & available_ids
+        page_record = (
+            block_map.get(normalized_page_id)
+            if isinstance(block_map, dict)
+            else None
+        )
+        if page_record is None and isinstance(block_map, dict):
+            page_record = next(
+                (
+                    record
+                    for block_id, record in block_map.items()
+                    if str(block_id).replace("-", "")
+                    == normalized_page_id.replace("-", "")
+                ),
+                None,
+            )
+        page_envelope = (
+            page_record.get("value", {})
+            if isinstance(page_record, dict)
+            else {}
+        )
+        page_value = (
+            page_envelope.get("value", {})
+            if isinstance(page_envelope, dict)
+            else {}
+        )
+        if not isinstance(page_value, dict):
+            page_value = {}
+        actual_space_id = str(
+            page_value.get("space_id")
+            or (
+                page_envelope.get("spaceId")
+                if isinstance(page_envelope, dict)
+                else ""
+            )
+            or ""
+        )
+        parent_id = str(page_value.get("parent_id") or "")
+        parent_table = str(page_value.get("parent_table") or "")
+        teamspace_name = ""
+        teamspace_member = False
+        if parent_table == "team" and parent_id and isinstance(record_map, dict):
+            team_map = record_map.get("team", {})
+            team_record = team_map.get(parent_id) if isinstance(team_map, dict) else None
+            team_envelope = (
+                team_record.get("value", {})
+                if isinstance(team_record, dict)
+                else {}
+            )
+            team_value = (
+                team_envelope.get("value", {})
+                if isinstance(team_envelope, dict)
+                else {}
+            )
+            if isinstance(team_value, dict):
+                teamspace_name = str(team_value.get("name") or "")
+                membership = team_value.get("membership", [])
+                teamspace_member = any(
+                    isinstance(item, dict)
+                    and str(item.get("user_id") or "") == str(self.user_id or "")
+                    and item.get("entity_type") == "user"
+                    for item in membership
+                ) if isinstance(membership, list) else False
+        accessible = (
+            response.status_code == 200
+            and isinstance(page_value, dict)
+            and str(page_value.get("id") or "").replace("-", "")
+            == normalized_page_id.replace("-", "")
         )
         error_value = ""
         if isinstance(body, dict):
@@ -3163,7 +3221,12 @@ class NotionOpusAPI:
             "page_id": normalized_page_id,
             "accessible": accessible,
             "status_code": response.status_code,
-            "space_id": self.space_id,
+            "space_id": actual_space_id,
+            "parent_id": parent_id,
+            "parent_table": parent_table,
+            "teamspace_id": parent_id if parent_table == "team" else "",
+            "teamspace_name": teamspace_name,
+            "teamspace_member": teamspace_member,
             "error": error_value[:500],
         }
 
