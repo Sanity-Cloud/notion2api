@@ -261,20 +261,44 @@ def expand_accounts_for_workspaces(
         for source in accounts:
             account = dict(source)
             raw_workspace_keys = account.get("workspace_keys")
-            # A recorded workspace membership never authorizes forwarding every
-            # browser credential to a newly enabled provider workspace.
-            if workspace.key == STCLOUD_STERNCOUNTY_KEY and not raw_workspace_keys:
-                continue
-            if raw_workspace_keys:
+            has_workspace_scope_declaration = "workspace_keys" in account
+            # An explicit empty scope list means no workspace authorization.
+            # Never reinterpret it as legacy/default access to another workspace.
+            if has_workspace_scope_declaration:
                 selectors = (
                     [item.strip() for item in raw_workspace_keys.split(",") if item.strip()]
                     if isinstance(raw_workspace_keys, str)
-                    else list(raw_workspace_keys)
+                    else list(raw_workspace_keys or [])
                 )
+                if not selectors:
+                    continue
                 allowed_workspace_keys = {
                     resolve_workspace_definition(selector).key for selector in selectors
                 }
                 if workspace.key not in allowed_workspace_keys:
+                    continue
+            else:
+                # Legacy accounts without a scope declaration may remain bound
+                # to the workspace already recorded on their own credential.
+                # An unscoped account with no resolvable workspace is retained
+                # only for the single legacy Sanity Monkey default, never for
+                # StCloud or a newly enabled secondary workspace.
+                source_workspace_id = str(account.get("space_id") or "").strip()
+                try:
+                    source_workspace_key = (
+                        resolve_workspace_definition(source_workspace_id).key
+                        if source_workspace_id
+                        else ""
+                    )
+                except ValueError:
+                    source_workspace_key = ""
+                if source_workspace_key:
+                    if workspace.key != source_workspace_key:
+                        continue
+                elif (
+                    workspace.key != default_workspace_definition().key
+                    or workspace.key == STCLOUD_STERNCOUNTY_KEY
+                ):
                     continue
             base_profile = str(account.get("base_profile_name") or account.get("profile_name") or "").strip()
             user_id = str(account.get("user_id") or "").strip()

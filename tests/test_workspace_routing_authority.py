@@ -237,3 +237,23 @@ def test_sterncounty_never_inherits_unscoped_existing_credentials(
     assert expanded[1]["governance_teamspace_id"] == (
         "427e8db4-6926-8161-8562-0042633e6187"
     )
+
+def test_explicit_empty_workspace_scope_excludes_account_from_every_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_workspace_env(monkeypatch)
+    _configure_sterncounty_governance(monkeypatch)
+    monkeypatch.setenv("SANITYCLOUD_ENABLED_WORKSPACES", "sanity-monkey,stcloud")
+    monkeypatch.setenv("SANITYCLOUD_DEFAULT_WORKSPACE", "stcloud")
+    accounts = [
+        {"profile_name": "unjoined", "user_id": "user-unjoined", "workspace_keys": []},
+        {"profile_name": "stcloud-member", "user_id": "user-stcloud", "workspace_keys": ["stcloud"]},
+        {"profile_name": "monkey-member", "user_id": "user-monkey", "workspace_keys": ["sanity-monkey"]},
+    ]
+
+    expanded = expand_accounts_for_workspaces(accounts)
+
+    assert [(item["profile_name"], item["workspace_key"]) for item in expanded] == [
+        ("monkey-member", "sanity-monkey"),
+        ("stcloud-member", "stcloud"),
+    ]
