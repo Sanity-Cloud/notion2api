@@ -72,7 +72,11 @@ def test_client_exposes_complete_governance_receipt() -> None:
     receipt = governance_receipt_from_client(client)
     assert receipt == {
         "contract_version": "test-v1",
+        "workspace_key": "",
+        "workspace_name": "",
         "workspace_id": "workspace-canonical",
+        "teamspace_key": "",
+        "teamspace_name": "",
         "teamspace_id": "teamspace-canonical",
         "authority_page_id": "authority-page",
         "documented_output_parent_page_id": "output-root",

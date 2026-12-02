@@ -275,6 +275,7 @@ class AccountPool:
             "workspace_key": self._workspace_key,
             "workspace_name": str(account.get("workspace_name") or "").strip(),
             "workspace_id": str(account.get("space_id") or "").strip(),
+            "teamspace_key": str(account.get("teamspace_key") or "").strip(),
             "teamspace_name": str(account.get("teamspace_name") or "").strip(),
             "teamspace_id": str(account.get("governance_teamspace_id") or "").strip(),
         }
@@ -418,6 +419,19 @@ class AccountPool:
             if index not in indices:
                 index = indices[0]
             return self._new_client(index)
+
+    def get_metadata_clients_for_workspace(self, selector: str) -> list[NotionOpusAPI]:
+        """Snapshot all candidate workspace accounts without changing selection.
+
+        Use before a global StCloud workspace switch, since automatic rotation
+        must never admit a second account that skipped governance validation.
+        """
+        with self._lock:
+            workspace_key = self._resolve_workspace_key_unlocked(selector)
+            return [
+                self._new_client(index)
+                for index in self._workspace_indices_for_key(workspace_key)
+            ]
 
     def get_client_for_workspace(
         self,
@@ -601,6 +615,7 @@ class AccountPool:
             "account_alias": capacity_alias(role),
             "workspace_key": workspace_key,
             "workspace_name": str(account.get("workspace_name") or "").strip(),
+            "teamspace_key": str(account.get("teamspace_key") or "").strip(),
             "teamspace_name": str(account.get("teamspace_name") or "").strip(),
             "user_name": str(account.get("user_name") or "").strip(),
             "user_email": str(account.get("user_email") or "").strip(),

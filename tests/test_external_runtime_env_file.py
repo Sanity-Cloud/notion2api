@@ -239,11 +239,15 @@ def test_legacy_no_runtime_selector_preserves_inline_fallback(tmp_path: Path):
     environ = os.environ.copy()
     environ.pop("NOTION2API_ENV_FILE", None)
     environ.pop("PYTHON_DOTENV_DISABLED", None)
+    repo_root = Path(__file__).resolve().parents[1]
+    environ["PYTHONPATH"] = os.pathsep.join(
+        item for item in (str(repo_root), environ.get("PYTHONPATH", "")) if item
+    )
     environ["NOTION_ACCOUNTS_FILE"] = str(tmp_path / "missing.json")
     environ["NOTION_ACCOUNTS"] = inline
     result = subprocess.run(
         [sys.executable, "-c", "import app.config;print(app.config.ACCOUNTS[0]['space_id'])"],
-        cwd=Path(__file__).resolve().parents[1],
+        cwd=tmp_path,
         env=environ,
         capture_output=True,
         text=True,

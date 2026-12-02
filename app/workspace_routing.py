@@ -16,12 +16,14 @@ class WorkspaceDefinition:
     contract: GovernanceContract
     authoritative: bool = False
     deprecated: bool = False
+    teamspace_key: str = ""
 
     def descriptor(self) -> dict[str, Any]:
         return {
             "workspace_key": self.key,
             "workspace_name": self.name,
             "workspace_id": self.contract.workspace_id,
+            "teamspace_key": self.teamspace_key,
             "teamspace_name": self.teamspace_name,
             "teamspace_id": self.contract.teamspace_id,
             "authoritative": self.authoritative,
@@ -34,6 +36,7 @@ SANITY_MANAGEMENT = WorkspaceDefinition(
     key="sanity-management",
     name="Sanity Management",
     teamspace_name="Sanity-Cloud-InScene",
+    teamspace_key="sanity-cloud-inscene",
     aliases=(
         "sanity-management",
         "sanity management",
@@ -56,6 +59,7 @@ SANITY_MONKEY = WorkspaceDefinition(
     key="sanity-monkey",
     name="Sanity Monkey",
     teamspace_name="Sanity-Monk",
+    teamspace_key="sanity-monk",
     aliases=(
         "sanity-monkey",
         "sanity monkey",
@@ -78,6 +82,7 @@ SANITYCLOUD_HQ = WorkspaceDefinition(
     key="sanitycloud-hq",
     name="SanityCloud-HQ (Deprecated)",
     teamspace_name="Sanity-Cloud-InScene-Deprecated",
+    teamspace_key="sanity-cloud-inscene-deprecated",
     aliases=(
         "sanitycloud-hq",
         "legacy-sanitycloud-hq",
@@ -95,21 +100,20 @@ SANITYCLOUD_HQ = WorkspaceDefinition(
     deprecated=True,
 )
 
-# StCloud/SternCounty is an explicit opt-in route. Its IDs are corroborated by
-# the owner-provided Notion HAR and an independent authorized Notion API read.
-# Do not substitute the teamspace home page for adopted governance roots.
-STCLOUD_STERNCOUNTY_KEY = "stcloud-sterncounty"
+# StCloud is the workspace identity; SternCounty is a separate default teamspace.
+# The combined legacy selector remains an alias only during migration.
+# The route fails closed until its three owner-adopted governance roots are configured.
+STCLOUD_WORKSPACE_KEY = "stcloud"
+STCLOUD_LEGACY_WORKSPACE_KEY = "stcloud-sterncounty"
+STCLOUD_STERNCOUNTY_KEY = STCLOUD_WORKSPACE_KEY  # compatibility constant; canonical value is workspace-only
+STCLOUD_STERNCOUNTY_TEAMSPACE_KEY = "sterncounty"
 STCLOUD_STERNCOUNTY_WORKSPACE_ID = "bfbe8db4-6926-81f1-838f-0003e37dae19"
 STCLOUD_STERNCOUNTY_TEAMSPACE_ID = "427e8db4-6926-8161-8562-0042633e6187"
 _STERNCOUNTY_SELECTORS = frozenset(
     {
-        STCLOUD_STERNCOUNTY_KEY,
-        "stcloud",
-        "sterncounty",
-        "stern county",
-        "stcloud sterncounty",
+        STCLOUD_WORKSPACE_KEY,
+        STCLOUD_LEGACY_WORKSPACE_KEY,
         STCLOUD_STERNCOUNTY_WORKSPACE_ID,
-        STCLOUD_STERNCOUNTY_TEAMSPACE_ID,
     }
 )
 _STERNCOUNTY_GOVERNANCE_ENV = (
@@ -130,10 +134,11 @@ def _stcloud_sterncounty_definition() -> WorkspaceDefinition:
             + ", ".join(missing)
         )
     return WorkspaceDefinition(
-        key=STCLOUD_STERNCOUNTY_KEY,
+        key=STCLOUD_WORKSPACE_KEY,
         name="StCloud",
         teamspace_name="SternCounty",
-        aliases=tuple(_STERNCOUNTY_SELECTORS),
+        teamspace_key=STCLOUD_STERNCOUNTY_TEAMSPACE_KEY,
+        aliases=(STCLOUD_LEGACY_WORKSPACE_KEY, STCLOUD_WORKSPACE_KEY),
         contract=GovernanceContract(
             version=values["SANITYCLOUD_STERNCOUNTY_CONTRACT_VERSION"],
             workspace_id=STCLOUD_STERNCOUNTY_WORKSPACE_ID,
@@ -146,7 +151,7 @@ def _stcloud_sterncounty_definition() -> WorkspaceDefinition:
                 "SANITYCLOUD_STERNCOUNTY_FEEDBACK_PARENT_PAGE_ID"
             ],
         ).validated(),
-        authoritative=False,
+        authoritative=True,
     )
 
 
@@ -180,6 +185,36 @@ def resolve_workspace_definition(selector: Any) -> WorkspaceDefinition:
     if len(matches) > 1:
         raise ValueError(f"Ambiguous Notion workspace selector: {selector}")
     return matches[0]
+
+
+def resolve_teamspace_selector(
+    workspace_selector: Any,
+    selector: Any = None,
+) -> str:
+    """Resolve a teamspace only inside an already selected workspace.
+
+    Teamspace names and IDs are never accepted by resolve_workspace_definition.
+    This prevents an organizational destination from being mistaken for an
+    authentication/account boundary.
+    """
+    workspace = (
+        workspace_selector
+        if isinstance(workspace_selector, WorkspaceDefinition)
+        else resolve_workspace_definition(workspace_selector)
+    )
+    normalized = _normalize(selector)
+    if not normalized:
+        return workspace.teamspace_key
+    accepted = {
+        _normalize(workspace.teamspace_key),
+        _normalize(workspace.teamspace_name),
+        _normalize(workspace.contract.teamspace_id),
+    }
+    if normalized in accepted:
+        return workspace.teamspace_key
+    raise ValueError(
+        f"Unknown teamspace selector for workspace {workspace.key!r}: {selector}"
+    )
 
 
 def configured_workspace_definitions() -> tuple[WorkspaceDefinition, ...]:
@@ -226,20 +261,44 @@ def expand_accounts_for_workspaces(
         for source in accounts:
             account = dict(source)
             raw_workspace_keys = account.get("workspace_keys")
-            # A recorded workspace membership never authorizes forwarding every
-            # browser credential to a newly enabled provider workspace.
-            if workspace.key == STCLOUD_STERNCOUNTY_KEY and not raw_workspace_keys:
-                continue
-            if raw_workspace_keys:
+            has_workspace_scope_declaration = "workspace_keys" in account
+            # An explicit empty scope list means no workspace authorization.
+            # Never reinterpret it as legacy/default access to another workspace.
+            if has_workspace_scope_declaration:
                 selectors = (
                     [item.strip() for item in raw_workspace_keys.split(",") if item.strip()]
                     if isinstance(raw_workspace_keys, str)
-                    else list(raw_workspace_keys)
+                    else list(raw_workspace_keys or [])
                 )
+                if not selectors:
+                    continue
                 allowed_workspace_keys = {
                     resolve_workspace_definition(selector).key for selector in selectors
                 }
                 if workspace.key not in allowed_workspace_keys:
+                    continue
+            else:
+                # Legacy accounts without a scope declaration may remain bound
+                # to the workspace already recorded on their own credential.
+                # An unscoped account with no resolvable workspace is retained
+                # only for the single legacy Sanity Monkey default, never for
+                # StCloud or a newly enabled secondary workspace.
+                source_workspace_id = str(account.get("space_id") or "").strip()
+                try:
+                    source_workspace_key = (
+                        resolve_workspace_definition(source_workspace_id).key
+                        if source_workspace_id
+                        else ""
+                    )
+                except ValueError:
+                    source_workspace_key = ""
+                if source_workspace_key:
+                    if workspace.key != source_workspace_key:
+                        continue
+                elif (
+                    workspace.key != default_workspace_definition().key
+                    or workspace.key == STCLOUD_STERNCOUNTY_KEY
+                ):
                     continue
             base_profile = str(account.get("base_profile_name") or account.get("profile_name") or "").strip()
             user_id = str(account.get("user_id") or "").strip()
@@ -255,9 +314,13 @@ def expand_accounts_for_workspaces(
                     ),
                     "workspace_key": workspace.key,
                     "workspace_name": workspace.name,
+                    "teamspace_key": workspace.teamspace_key,
                     "teamspace_name": workspace.teamspace_name,
                     "space_id": workspace.contract.workspace_id,
-                    "workspace_membership_verified": True,
+                    # A workspace_keys declaration authorizes routing intent,
+                    # but is not an authenticated proof of provider membership.
+                    "workspace_membership_verified": False,
+                    "workspace_membership_declared": has_workspace_scope_declaration,
                 }
             )
             workspace_accounts.append(account)

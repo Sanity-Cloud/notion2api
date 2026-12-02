@@ -84,15 +84,23 @@ class GovernanceContract:
 
     def operating_instruction(self) -> str:
         return (
-            f"SanityCloud governance contract {self.version}: use workspace "
-            f"{self.workspace_id} and teamspace {self.teamspace_id}. Treat page "
-            f"{self.authority_page_id} as the ultimate governance authority and source "
-            "of truth. Preserve source lineage and distinguish verified evidence, "
-            "hypotheses, drafts, and adopted decisions. Route durable documented outputs "
-            f"beneath {self.documented_output_parent_page_id}. Route procedural feedback, "
-            "contradictions, exceptions, and lessons learned beneath "
-            f"{self.procedural_feedback_parent_page_id}. Do not silently substitute another "
-            "workspace, teamspace, authority page, output root, or feedback root."
+            f"Notion2API governance contract {self.version}: authenticate and bind accounts "
+            f"to workspace {self.workspace_id}. Teamspace {self.teamspace_id} is the default "
+            "organizational destination within that workspace, not an authentication or "
+            "account-selection boundary. Treat page "
+            f"{self.authority_page_id} as the governance authority and source of truth. "
+            "Workspace-wide discovery may search every page the "
+            "authenticated account is authorized to access, regardless of teamspace. New "
+            "durable outputs default beneath "
+            f"{self.documented_output_parent_page_id}; procedural feedback, contradictions, "
+            "exceptions, and lessons learned default beneath "
+            f"{self.procedural_feedback_parent_page_id}. Explicit workspace overrides must "
+            "resolve a separate authorized workspace membership. Explicit teamspace or "
+            "parent-page overrides must remain within the selected workspace and pass "
+            "provider-native access checks. Changing teamspace must never switch workspace. "
+            "Do not silently substitute another workspace, teamspace, authority page, output "
+            "root, or feedback root. Preserve source lineage and distinguish verified "
+            "evidence, hypotheses, drafts, and adopted decisions."
         )
 
     def bind_accounts(
@@ -159,7 +167,11 @@ class GovernanceContract:
 def governance_receipt_from_client(client: Any) -> dict[str, Any]:
     return {
         "contract_version": _clean(getattr(client, "governance_contract_version", "")),
+        "workspace_key": _clean(getattr(client, "workspace_key", "")),
+        "workspace_name": _clean(getattr(client, "workspace_name", "")),
         "workspace_id": _clean(getattr(client, "governance_workspace_id", "")),
+        "teamspace_key": _clean(getattr(client, "teamspace_key", "")),
+        "teamspace_name": _clean(getattr(client, "teamspace_name", "")),
         "teamspace_id": _clean(getattr(client, "governance_teamspace_id", "")),
         "authority_page_id": _clean(
             getattr(client, "governance_authority_page_id", "")

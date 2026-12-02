@@ -208,7 +208,11 @@ def test_switch_route_pin_auto_and_rollback(monkeypatch: pytest.MonkeyPatch) -> 
             "page_id": page_id,
             "accessible": True,
             "status_code": 200,
-            "space_id": self.space_id,
+            "space_id": self.governance_workspace_id,
+            "parent_id": self.governance_teamspace_id,
+            "parent_table": "team",
+            "teamspace_id": self.governance_teamspace_id,
+            "teamspace_member": True,
             "error": "",
         },
     )
@@ -288,3 +292,17 @@ def test_computer_use_request_uses_configured_profile(monkeypatch) -> None:
 
     assert selected.profile_name == "sanity-management-account-4"
     assert selected.account_key == "worker@example.com"
+
+
+def test_workspace_preflight_snapshot_is_nonmutating_and_covers_all_accounts():
+    pool = AccountPool([
+        _governed_account("primary", "primary@example.com", "user-1"),
+        _governed_account("har", "har@example.com", "user-2"),
+    ])
+    before = pool.get_selection_summary()
+    clients = pool.get_metadata_clients_for_workspace("legacy:workspacecanonical")
+    after = pool.get_selection_summary()
+    assert len(clients) == 2
+    assert {client.profile_name for client in clients} == {"primary", "har"}
+    assert before["workspace_key"] == after["workspace_key"]
+    assert before["mode"] == after["mode"]
