@@ -257,3 +257,23 @@ def test_explicit_empty_workspace_scope_excludes_account_from_every_workspace(
         ("monkey-member", "sanity-monkey"),
         ("stcloud-member", "stcloud"),
     ]
+
+
+def test_workspace_scope_declaration_is_not_proof_of_provider_membership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_workspace_env(monkeypatch)
+    _configure_sterncounty_governance(monkeypatch)
+    monkeypatch.setenv("SANITYCLOUD_ENABLED_WORKSPACES", "stcloud")
+    monkeypatch.setenv("SANITYCLOUD_DEFAULT_WORKSPACE", "stcloud")
+    accounts = [{
+        "profile_name": "test-profile",
+        "user_id": "synthetic-user",
+        "workspace_keys": ["stcloud"],
+    }]
+
+    routed = expand_accounts_for_workspaces(accounts)
+    assert len(routed) == 1
+    assert routed[0]["workspace_key"] == "stcloud"
+    assert routed[0]["workspace_membership_declared"] is True
+    assert routed[0]["workspace_membership_verified"] is False

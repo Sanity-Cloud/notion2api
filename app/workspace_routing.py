@@ -317,7 +317,10 @@ def expand_accounts_for_workspaces(
                     "teamspace_key": workspace.teamspace_key,
                     "teamspace_name": workspace.teamspace_name,
                     "space_id": workspace.contract.workspace_id,
-                    "workspace_membership_verified": True,
+                    # A workspace_keys declaration authorizes routing intent,
+                    # but is not an authenticated proof of provider membership.
+                    "workspace_membership_verified": False,
+                    "workspace_membership_declared": has_workspace_scope_declaration,
                 }
             )
             workspace_accounts.append(account)

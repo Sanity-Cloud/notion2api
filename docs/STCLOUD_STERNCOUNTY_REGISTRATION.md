@@ -89,3 +89,34 @@ Four configured Notion account profiles were checked against all three governanc
 5. Verify production Gemini web app discovery and actual tool invocation through port 8130. Candidate MCP protocol success does not itself prove Google's web client completed its own test.
 
 All legal case artifacts and filing HOLD controls remain unchanged.
+
+## Direct source review and bounded corrections — 2026-12-02 (PR #23)
+
+Direct author review identified and corrected seven source-level risks, with regression cases:
+
+1. **Fail-open workspace identity on mutation targets.** `_verify_page_in_workspace` formerly let a readable target pass if the selected client had neither a verified governance workspace ID nor `space_id`. It now rejects missing workspace identity with HTTP 409.
+2. **Silent legacy output-parent fallback.** An unconfigured StCloud output root previously fell back to `resolve_repo_ai_parent_page_id()`. StCloud now refuses that fallback; unrelated legacy RepoAI routes retain their original behavior.
+3. **Incomplete teamspace ancestry check.** Page-access inspection previously handled only a direct `parent_table=team` relationship. It now follows available block ancestors, enforces same-workspace ancestry, detects loops, and fails closed when membership or ancestry cannot be proven.
+4. **False membership attestation.** Account expansion previously labeled configured workspace-key declarations as `workspace_membership_verified=True`. This is now false until separately proven by authenticated provider reads; `workspace_membership_declared` records routing intent.
+5. **Legacy workspace switching regression.** The new three-root SternCounty teamspace gate would have applied to unrelated existing workspaces. The strict three-root/teamspace verification now applies only to canonical StCloud; legacy workspaces preserve authority-only switching while still requiring correct workspace ID.
+6. **Legacy-alias bypass risk.** The strict teamspace gate is selected by immutable canonical StCloud workspace ID rather than a mutable workspace-key string; the legacy combined alias cannot bypass membership verification.
+7. **Pre-admission routing race / incomplete rotation verification.** A workspace switch previously mutated global routing before awaiting provider verification of one account, allowing concurrent requests to use a potentially unauthorized workspace. It now preflights without mutation and validates all eligible StCloud accounts before enabling automatic rotation. A failed preflight leaves the original global selection intact.
+
+The canonical roots were previously observed by candidate-specific provider `loadPageChunk` as direct SternCounty team children. Separate Notion API parent representations need not match v3 internal parent tables. This source work does not establish current live credentials, effective audiences, or production acceptance.
+
+The PR remains DRAFT / HOLD after author correction. Independent reviewer approval, full regression evidence, release ownership, account scope, rollback, service-only cutover, and post-deployment user acceptance are distinct gates. No source changes were made to the dirty primary checkout.
+
+### Scoped authenticated read-only canary (2026-12-02)
+
+- Executed candidate environment on the authorized Windows host without changing the production service, selecting accounts, or writing Notion data.
+- All **3** configured eligible StCloud profiles passed read-only access, actual StCloud workspace ID, exact SternCounty parent ancestry and direct teamspace membership checks for **all 3** adopted roots (**9/9 verified**).
+- Result file (non-secret): `X:/CodeArchives/2026-12-02/SternCounty-reconciliation/PR23-live-readonly-membership.json`.
+- The test proves these specific page/membership reads at execution time, not effective human ACL parity, mutation authority, future membership or live runtime cutover.
+- Account permissions can change after the preflight. The selected account's provider authorization remains authoritative at operation time; do not treat the preflight as a durable authorization lease or permission equivalence proof.
+
+### Post-correction regression receipt
+
+- Focused workspace/scope/account regression: **70 passed**, native exit 0.
+- Full repository regression: **957 passed in 126.27 seconds**, native exit 0, using the candidate worktree.
+- `git diff --check` passed; candidate-only changes retained in PR #23 branch and primary checkout left untouched.
+- These results establish local source acceptance only. Independent review, rollback rehearsal, production activation and end-user MCP behavior are not certified by tests.

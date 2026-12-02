@@ -20,6 +20,7 @@ from app.mutation_policy import (
     require_mutation_capability,
 )
 from app.notion_client import NotionUpstreamError
+from app.workspace_routing import STCLOUD_STERNCOUNTY_WORKSPACE_ID
 from app.unsafe_url_continuation import (
     allow_pending_unsafe_urls_once,
     get_remembered_unsafe_url_steps,
@@ -276,17 +277,28 @@ async def _verify_governance_destinations(
     client: Any,
     governance: dict[str, Any],
 ) -> None:
-    """Verify every configured governance root is readable in the bound workspace."""
+    """Verify authority, plus StCloud's adopted roots and teamspace membership."""
     expected_workspace = _normalized_scope_id(governance.get("workspace_id"))
     expected_teamspace = _normalized_scope_id(governance.get("teamspace_id"))
     if not expected_workspace:
         raise RuntimeError("Selected workspace governance has no canonical workspace ID.")
     if not expected_teamspace:
         raise RuntimeError("Selected workspace governance has no canonical teamspace ID.")
+    # The expanded three-root/teamspace gate is specific to the adopted StCloud
+    # migration. Existing workspaces previously verified the authority only:
+    # imposing new teamspace membership semantics on them can break established
+    # account switching without an approved migration for those workspaces.
+    strict_teamspace = expected_workspace == _normalized_scope_id(
+        STCLOUD_STERNCOUNTY_WORKSPACE_ID
+    )
     destinations = (
-        ("authority", governance.get("authority_page_id")),
-        ("documented-output", governance.get("documented_output_parent_page_id")),
-        ("procedural-feedback", governance.get("procedural_feedback_parent_page_id")),
+        (
+            ("authority", governance.get("authority_page_id")),
+            ("documented-output", governance.get("documented_output_parent_page_id")),
+            ("procedural-feedback", governance.get("procedural_feedback_parent_page_id")),
+        )
+        if strict_teamspace
+        else (("authority", governance.get("authority_page_id")),)
     )
     for role, raw_page_id in destinations:
         page_id = str(raw_page_id or "").strip()
@@ -302,20 +314,16 @@ async def _verify_governance_destinations(
             raise RuntimeError(
                 f"Canonical {role} destination does not belong to the selected workspace."
             )
-        actual_teamspace = _normalized_scope_id(
-            access.get("teamspace_id") or access.get("parent_id")
-        )
-        if (
-            str(access.get("parent_table") or "") != "team"
-            or actual_teamspace != expected_teamspace
-        ):
-            raise RuntimeError(
-                f"Canonical {role} destination is not inside the selected teamspace."
-            )
-        if access.get("teamspace_member") is not True:
-            raise RuntimeError(
-                f"Selected account is not a member of the canonical teamspace for {role} access."
-            )
+        if strict_teamspace:
+            actual_teamspace = _normalized_scope_id(access.get("teamspace_id"))
+            if not actual_teamspace or actual_teamspace != expected_teamspace:
+                raise RuntimeError(
+                    f"Canonical {role} destination has no verified ancestry in the selected teamspace."
+                )
+            if access.get("teamspace_member") is not True:
+                raise RuntimeError(
+                    f"Selected account is not a member of the canonical teamspace with verified proof for {role} access."
+                )
 
 
 async def _verify_page_in_workspace(client: Any, page_id: str) -> None:
@@ -345,8 +353,18 @@ async def _verify_page_in_workspace(client: Any, page_id: str) -> None:
     expected_workspace = _normalized_scope_id(
         getattr(client, "governance_workspace_id", "") or getattr(client, "space_id", "")
     )
+    if not expected_workspace:
+        raise HTTPException(
+            status_code=409,
+            detail=_error_detail(
+                message="Selected account has no verified workspace identity.",
+                code="notion_workspace_identity_unverified",
+                error_type="conflict_error",
+                param="page_id",
+            ),
+        )
     actual_workspace = _normalized_scope_id(access.get("space_id"))
-    if expected_workspace and actual_workspace != expected_workspace:
+    if actual_workspace != expected_workspace:
         raise HTTPException(
             status_code=409,
             detail=_error_detail(
@@ -356,6 +374,29 @@ async def _verify_page_in_workspace(client: Any, page_id: str) -> None:
                 param="page_id",
             ),
         )
+
+
+def _resolve_create_parent_page_id(client: Any, requested_parent: Any) -> str:
+    """Choose an explicit page or a bound output root, never a cross-workspace fallback."""
+    requested = str(requested_parent or "").strip()
+    if requested:
+        return client._normalize_notion_id(requested, field_name="parent_page_id")
+    canonical = str(
+        getattr(client, "documented_output_parent_page_id", "") or ""
+    ).strip()
+    if canonical:
+        return canonical
+    if str(getattr(client, "workspace_key", "") or "") == "stcloud":
+        raise ValueError(
+            "No canonical documented-output parent page is configured for this workspace."
+        )
+    # Preserve the pre-migration RepoAI convention in unrelated workspaces.
+    fallback = str(client.resolve_repo_ai_parent_page_id() or "").strip()
+    if not fallback:
+        raise ValueError(
+            "No accessible documented-output parent page is configured for this workspace."
+        )
+    return fallback
 
 
 _REPO_AI_PUBLICATION_AUTHORIZATION_BASIS = (
@@ -709,15 +750,32 @@ async def switch_workspace(
     pool = request.app.state.account_pool
     switched = False
     try:
-        pool.switch_workspace(body.selector)
-        switched = True
-        candidate = pool.get_metadata_client()
+        # Preflight without changing global routing. Previously the pool switched
+        # before an awaited provider check, exposing concurrent requests to a
+        # workspace whose membership/roots had not yet been verified.
+        candidate = pool.get_metadata_client_for_workspace(body.selector)
         governance = governance_receipt_from_client(candidate)
         if not governance.get("aligned"):
             raise RuntimeError(
                 "Selected workspace is not aligned with its governance contract"
             )
-        await _verify_governance_destinations(candidate, governance)
+        is_stcloud = _normalized_scope_id(governance.get("workspace_id")) == (
+            _normalized_scope_id(STCLOUD_STERNCOUNTY_WORKSPACE_ID)
+        )
+        candidates = (
+            pool.get_metadata_clients_for_workspace(body.selector)
+            if is_stcloud
+            else [candidate]
+        )
+        for account_client in candidates:
+            account_governance = governance_receipt_from_client(account_client)
+            if not account_governance.get("aligned"):
+                raise RuntimeError(
+                    "Selected workspace contains an account with misaligned governance."
+                )
+            await _verify_governance_destinations(account_client, account_governance)
+        pool.switch_workspace(body.selector)
+        switched = True
         return _account_selection_response(pool)
     except (ValueError, RuntimeError) as exc:
         if switched:
@@ -982,22 +1040,7 @@ async def create_page(request: Request, body: CreatePageRequest) -> CreatePageRe
             body.workspace,
             body.idempotency_key,
         )
-        requested_parent = str(body.parent_page_id or "").strip()
-        if requested_parent:
-            parent_page_id = client._normalize_notion_id(
-                requested_parent,
-                field_name="parent_page_id",
-            )
-        else:
-            parent_page_id = str(
-                getattr(client, "documented_output_parent_page_id", "")
-                or client.resolve_repo_ai_parent_page_id()
-                or ""
-            ).strip()
-            if not parent_page_id:
-                raise ValueError(
-                    "No canonical documented-output parent page is configured for this workspace."
-                )
+        parent_page_id = _resolve_create_parent_page_id(client, body.parent_page_id)
         await _verify_page_in_workspace(client, parent_page_id)
         await _require_notion_mutation(request, client, "page.create")
         result = await run_in_threadpool(

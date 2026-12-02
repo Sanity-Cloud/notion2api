@@ -3176,35 +3176,77 @@ class NotionOpusAPI:
         )
         parent_id = str(page_value.get("parent_id") or "")
         parent_table = str(page_value.get("parent_table") or "")
+        teamspace_id = ""
         teamspace_name = ""
         teamspace_member = False
-        if parent_table == "team" and parent_id and isinstance(record_map, dict):
-            team_map = record_map.get("team", {})
-            team_record = team_map.get(parent_id) if isinstance(team_map, dict) else None
-            team_envelope = (
-                team_record.get("value", {})
-                if isinstance(team_record, dict)
-                else {}
+
+        def record_value(table: Any, record_id: str) -> dict[str, Any]:
+            """Resolve a Notion v3 record without trusting its lookup key format."""
+            if not isinstance(table, dict):
+                return {}
+            normalized_id = str(record_id).replace("-", "").casefold()
+            record = next(
+                (
+                    value
+                    for key, value in table.items()
+                    if str(key).replace("-", "").casefold() == normalized_id
+                ),
+                None,
             )
-            team_value = (
-                team_envelope.get("value", {})
-                if isinstance(team_envelope, dict)
-                else {}
-            )
-            if isinstance(team_value, dict):
+            envelope = record.get("value") if isinstance(record, dict) else None
+            value = envelope.get("value") if isinstance(envelope, dict) else None
+            return value if isinstance(value, dict) else {}
+
+        # A child page can be several blocks below its teamspace. Verify each
+        # available ancestor instead of incorrectly requiring a direct team
+        # parent. Missing ancestors or memberships must remain unverified.
+        ancestor = page_value
+        visited = {normalized_page_id.replace("-", "").casefold()}
+        for _ in range(32):
+            ancestor_parent_id = str(ancestor.get("parent_id") or "")
+            ancestor_parent_table = str(ancestor.get("parent_table") or "")
+            if not ancestor_parent_id:
+                break
+            normalized_parent = ancestor_parent_id.replace("-", "").casefold()
+            if normalized_parent in visited:
+                break
+            visited.add(normalized_parent)
+            if ancestor_parent_table == "team":
+                teamspace_id = ancestor_parent_id
+                team_value = record_value(
+                    record_map.get("team", {}) if isinstance(record_map, dict) else {},
+                    ancestor_parent_id,
+                )
                 teamspace_name = str(team_value.get("name") or "")
                 membership = team_value.get("membership", [])
-                teamspace_member = any(
+                teamspace_member = bool(self.user_id) and isinstance(membership, list) and any(
                     isinstance(item, dict)
-                    and str(item.get("user_id") or "") == str(self.user_id or "")
+                    and str(item.get("user_id") or "").replace("-", "").casefold()
+                    == str(self.user_id).replace("-", "").casefold()
                     and item.get("entity_type") == "user"
                     for item in membership
-                ) if isinstance(membership, list) else False
+                )
+                break
+            if ancestor_parent_table != "block":
+                break
+            next_ancestor = record_value(block_map, ancestor_parent_id)
+            if not next_ancestor:
+                break
+            ancestor_space = str(next_ancestor.get("space_id") or "")
+            if (
+                ancestor_space
+                and actual_space_id
+                and ancestor_space.replace("-", "").casefold()
+                != actual_space_id.replace("-", "").casefold()
+            ):
+                break
+            ancestor = next_ancestor
+
         accessible = (
             response.status_code == 200
-            and isinstance(page_value, dict)
-            and str(page_value.get("id") or "").replace("-", "")
-            == normalized_page_id.replace("-", "")
+            and bool(actual_space_id)
+            and str(page_value.get("id") or "").replace("-", "").casefold()
+            == normalized_page_id.replace("-", "").casefold()
         )
         error_value = ""
         if isinstance(body, dict):
@@ -3224,7 +3266,7 @@ class NotionOpusAPI:
             "space_id": actual_space_id,
             "parent_id": parent_id,
             "parent_table": parent_table,
-            "teamspace_id": parent_id if parent_table == "team" else "",
+            "teamspace_id": teamspace_id,
             "teamspace_name": teamspace_name,
             "teamspace_member": teamspace_member,
             "error": error_value[:500],

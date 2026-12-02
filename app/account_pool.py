@@ -420,6 +420,19 @@ class AccountPool:
                 index = indices[0]
             return self._new_client(index)
 
+    def get_metadata_clients_for_workspace(self, selector: str) -> list[NotionOpusAPI]:
+        """Snapshot all candidate workspace accounts without changing selection.
+
+        Use before a global StCloud workspace switch, since automatic rotation
+        must never admit a second account that skipped governance validation.
+        """
+        with self._lock:
+            workspace_key = self._resolve_workspace_key_unlocked(selector)
+            return [
+                self._new_client(index)
+                for index in self._workspace_indices_for_key(workspace_key)
+            ]
+
     def get_client_for_workspace(
         self,
         selector: str,

@@ -292,3 +292,17 @@ def test_computer_use_request_uses_configured_profile(monkeypatch) -> None:
 
     assert selected.profile_name == "sanity-management-account-4"
     assert selected.account_key == "worker@example.com"
+
+
+def test_workspace_preflight_snapshot_is_nonmutating_and_covers_all_accounts():
+    pool = AccountPool([
+        _governed_account("primary", "primary@example.com", "user-1"),
+        _governed_account("har", "har@example.com", "user-2"),
+    ])
+    before = pool.get_selection_summary()
+    clients = pool.get_metadata_clients_for_workspace("legacy:workspacecanonical")
+    after = pool.get_selection_summary()
+    assert len(clients) == 2
+    assert {client.profile_name for client in clients} == {"primary", "har"}
+    assert before["workspace_key"] == after["workspace_key"]
+    assert before["mode"] == after["mode"]
